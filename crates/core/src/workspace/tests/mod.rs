@@ -12,6 +12,7 @@ mod labels;
 mod models;
 mod program;
 mod quick;
+mod rex_menus;
 mod rex_tabs;
 mod rig;
 mod sessions;

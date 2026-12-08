@@ -10,7 +10,7 @@
 //!     its list (Rex's "Move to Session");
 //!   - a drop that would change nothing (the row's own place): no target.
 //! - The release on the list sends [`SidebarAction::MoveTab`]
-//!   (`WorkspaceCore::move_tab_to`: reorder, or move to another worktree; saved in
+//!   (`WorkspaceCore::drop_tab_row`: reorder, or move to another worktree; saved in
 //!   `layout.json`). A release anywhere else drops nothing: the panes' and the shell's drops
 //!   take other payload types (`DraggedTab`, Finder's `ExternalPaths`), so a row is never
 //!   merged into a pane's split, and a Finder folder dropped on the sidebar still adds a repo.
@@ -479,6 +479,7 @@ mod tests {
             repo_root: None,
             can_branch: false,
             deletable: false,
+            collapsed: false,
             rows: panes.iter().map(|p| tab(*p)).collect(),
         }
     }

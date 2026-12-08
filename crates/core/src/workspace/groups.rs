@@ -586,6 +586,15 @@ impl WorktreeTabs {
         Some(id)
     }
 
+    /// Remove the tab holding `pane` (an emptied group collapses into its neighbour; the
+    /// last group stays, empty). The tab that was active stays active.
+    pub fn remove_tab(&mut self, pane: PaneId) -> Option<Tab> {
+        let (g, i) = self.locate_pane(pane)?;
+        let tab = self.take_tab(g, i)?;
+        self.collapse_empty();
+        Some(tab)
+    }
+
     /// Remove tab `index` from group `from` (no collapse).
     fn take_tab(&mut self, from: GroupId, index: usize) -> Option<Tab> {
         let g = self.group_mut(from)?;
@@ -640,13 +649,6 @@ impl WorktreeTabs {
         }
         let last = groups.last().expect("a worktree has a group");
         (last.id, last.tabs.len())
-    }
-
-    /// Take tab `index` out of group `from` (an emptied group collapses into a neighbour).
-    pub fn remove_tab(&mut self, from: GroupId, index: usize) -> Option<Tab> {
-        let tab = self.take_tab(from, index)?;
-        self.collapse_empty();
-        Some(tab)
     }
 
     /// Put `tab` at slot `at` of group `to` (past the end appends) as its active tab, the

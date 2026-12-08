@@ -22,6 +22,7 @@
 //! [`holds_running`] is true (the sidebar itself caches nothing).
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -29,18 +30,19 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, point, px, size, AnyElement, App,
     AppContext as _, Bounds, Div, ElementId, Entity, EntityId, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathBuilder, Pixels,
-    Point, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathBuilder, RenderOnce,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
+use twenty2nd_core::commands::{hint, Command, Platform};
 use twenty2nd_core::geom::{pos2, Rect};
 use twenty2nd_core::models::measure::{Measure, TextStyle};
 use twenty2nd_core::models::sidebar::{
     side_cells, side_filter_field, side_footer, side_layout, tile_stack, SideList, SideRow,
-    SideSection, SideTab, SidebarAction, GAP, GLYPH, PAD, SIDE_DOT, SIDE_DOT_RING, SIDE_FADE_W,
-    SIDE_FOOT_BTN, SIDE_FOOT_H, SIDE_HEAD_H, SIDE_HEAD_SIZE, SIDE_HEAD_X, SIDE_ROW_H,
+    SideSection, SideTab, SidebarAction, TabOp, GAP, GLYPH, PAD, SIDE_DOT, SIDE_DOT_RING,
+    SIDE_FADE_W, SIDE_FOOT_BTN, SIDE_FOOT_H, SIDE_HEAD_H, SIDE_HEAD_SIZE, SIDE_HEAD_X, SIDE_ROW_H,
     SIDE_STACK_STEP, SIDE_TILE,
 };
+use twenty2nd_core::workspace::panes::PaneId;
 use twenty2nd_design::icons::Icon;
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::Theme;
@@ -52,7 +54,7 @@ use twenty2nd_design::Rgba;
 
 use crate::color::hsla;
 use crate::kit::measure::{font_for, GpuiMeasure};
-use crate::kit::popover::popover;
+use crate::kit::menu::{Entry, MenuSlot};
 use crate::kit::radius::RADIUS_SM;
 use crate::kit::spinner::{self, Spinner};
 use crate::kit::status_mark::pie_points;
@@ -77,13 +79,11 @@ const DIRTY_DOT: f32 = 4.0;
 /// A sidebar action handler.
 pub type OnAction = Rc<dyn Fn(SidebarAction, &mut Window, &mut App)>;
 
-/// A right-click menu: where it opened and its entries.
-#[derive(Clone)]
-struct Menu {
-    at: Point<Pixels>,
-    items: Vec<(&'static str, SidebarAction)>,
-    /// What had the keyboard focus before the menu opened; it gets it back on close.
-    restore: Option<FocusHandle>,
+/// What the pointer is over (Rex shows a header's ⊕ and chevron, and a row's ×, only then).
+#[derive(Debug, Clone, PartialEq)]
+enum Hovered {
+    Head(PathBuf),
+    Tab(PaneId),
 }
 
 /// The footer's tab filter: open or not, its field (made on first open) and what had the
@@ -103,11 +103,11 @@ pub struct SidebarState {
     pub scroll: ScrollHandle,
     /// The sidebar's width in points ([`DEFAULT_WIDTH`]).
     pub width: f32,
-    /// The open right-click menu, if any.
-    menu: Rc<RefCell<Option<Menu>>>,
-    /// The menu's focus (made on the first render): while the menu is open it holds the
-    /// keyboard, so Esc closes it (the `Popover` context) and never reaches a terminal.
-    focus: Rc<RefCell<Option<FocusHandle>>>,
+    /// The right-click menus (tab row, worktree header): the kit menu, which holds the
+    /// keyboard while open, so its keys and Esc never reach a terminal.
+    menu: MenuSlot<SidebarAction>,
+    /// The header or row under the pointer.
+    hovered: Rc<RefCell<Option<Hovered>>>,
     filter: Rc<RefCell<Filter>>,
     /// G7: the dragged row and its target (`sidebar_dnd`).
     dnd: Rc<RefCell<RowDrop>>,
@@ -118,8 +118,8 @@ impl Default for SidebarState {
         SidebarState {
             scroll: ScrollHandle::new(),
             width: DEFAULT_WIDTH,
-            menu: Rc::default(),
-            focus: Rc::default(),
+            menu: MenuSlot::default(),
+            hovered: Rc::default(),
             filter: Rc::default(),
             dnd: Rc::default(),
         }
@@ -129,7 +129,12 @@ impl Default for SidebarState {
 impl SidebarState {
     /// A right-click menu is open.
     pub fn menu_open(&self) -> bool {
-        self.menu.borrow().is_some()
+        self.menu.is_open()
+    }
+
+    /// The open menu's entries (top level), for tests.
+    pub fn menu_labels(&self) -> Vec<String> {
+        self.menu.labels()
     }
 
     /// The filter field is open.
@@ -150,20 +155,7 @@ impl SidebarState {
     /// own Esc and outside-click handlers are gone); the keyboard goes back where it was if
     /// the menu still had it.
     pub fn close_menu(&self, window: &mut Window, cx: &mut App) {
-        let Some(closed) = self.menu.borrow_mut().take() else {
-            return;
-        };
-        let held = self
-            .focus
-            .borrow()
-            .as_ref()
-            .is_some_and(|f| f.is_focused(window));
-        if held {
-            match closed.restore {
-                Some(r) => window.focus(&r, cx),
-                None => window.blur(cx),
-            }
-        }
+        self.menu.close(window, cx);
     }
 }
 
@@ -214,6 +206,10 @@ pub struct SideColors {
     pub capsule_edge: Rgba,
     /// A row under the pointer.
     pub row_fill_hover: Rgba,
+    /// A hover tool's plate under the pointer (a row's ×, a header's ⊕ and chevron), and a
+    /// header tool's glyph.
+    pub tool_plate: Rgba,
+    pub head_tool: Rgba,
     /// The icon tile, the tiles stacked behind it and a shell's glyph.
     pub tile: Rgba,
     pub tile_back: Rgba,
@@ -261,6 +257,8 @@ impl SideColors {
                 theme.card
             },
             row_fill_hover: theme.surface,
+            tool_plate: theme.rule2,
+            head_tool: theme.dim,
             tile,
             tile_back: mix(tile, theme.fg, 0.22),
             shell_glyph: theme.running,
@@ -444,8 +442,10 @@ struct Ctx<'a> {
     fill: Rgba,
     phase: f32,
     on_action: &'a OnAction,
-    menu: &'a Rc<RefCell<Option<Menu>>>,
-    focus: FocusHandle,
+    menu: &'a MenuSlot<SidebarAction>,
+    hovered: &'a Rc<RefCell<Option<Hovered>>>,
+    /// The whole list (the filter may hide rows): the menus' targets and limits.
+    all: &'a SideList,
     view: EntityId,
 }
 
@@ -455,31 +455,42 @@ impl Ctx<'_> {
         move |window, cx| on(action.clone(), window, cx)
     }
 
-    /// Right-click opens `items` as a menu at the pointer.
+    /// Right-click opens `entries` as a menu at the pointer.
     fn menu_on_right_click(
         &self,
-        items: Vec<(&'static str, SidebarAction)>,
+        entries: Vec<Entry<SidebarAction>>,
     ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
-        let menu = Rc::clone(self.menu);
-        let focus = self.focus.clone();
+        let menu = self.menu.clone();
         let view = self.view;
         move |ev, window, cx| {
             cx.stop_propagation();
-            let mut slot = menu.borrow_mut();
-            // Reopening keeps the focus that was there before the first menu.
-            let restore = match slot.take() {
-                Some(open) => open.restore,
-                None => window.focused(cx).filter(|f| *f != focus),
-            };
-            *slot = Some(Menu {
-                at: ev.position,
-                items: items.clone(),
-                restore,
-            });
-            drop(slot);
-            window.focus(&focus, cx);
+            menu.open_at(ev.position, entries.clone(), window, cx);
             cx.notify(view);
         }
+    }
+
+    /// Track the pointer over the header or row `what` (its hover tools show).
+    fn track_hover(&self, what: Hovered) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        let hovered = Rc::clone(self.hovered);
+        let view = self.view;
+        move |on, _, cx| {
+            let mut h = hovered.borrow_mut();
+            let next = if *on {
+                Some(what.clone())
+            } else if h.as_ref() == Some(&what) {
+                None
+            } else {
+                h.clone()
+            };
+            if *h != next {
+                *h = next;
+                cx.notify(view);
+            }
+        }
+    }
+
+    fn is_hovered(&self, what: &Hovered) -> bool {
+        self.hovered.borrow().as_ref() == Some(what)
     }
 }
 
@@ -530,6 +541,9 @@ impl RenderOnce for Sidebar {
             window,
             cx,
         );
+        // The open menu (drawn before the rows borrow the window for measuring).
+        let pick: OnAction = Rc::clone(&on_action);
+        let menu = state.menu.render(MENU, pick, window, cx);
         let m = GpuiMeasure(window);
         let c = SideColors::of(&theme);
         let fill = fill.unwrap_or(c.bg);
@@ -542,11 +556,8 @@ impl RenderOnce for Sidebar {
             phase,
             on_action: &on_action,
             menu: &state.menu,
-            focus: state
-                .focus
-                .borrow_mut()
-                .get_or_insert_with(|| cx.focus_handle())
-                .clone(),
+            hovered: &state.hovered,
+            all: &list,
             view: window.current_view(),
         };
         let rows: Vec<AnyElement> = match replace {
@@ -566,11 +577,6 @@ impl RenderOnce for Sidebar {
                 .collect(),
         };
         let rows = dnd.rows(&layout, &shown, rows, replace.is_none() && !list.is_empty());
-        let menu = state
-            .menu
-            .borrow()
-            .clone()
-            .map(|menu| menu_popover(&ctx, menu));
         let foot = footer(&ctx, &list, &state);
         div()
             .debug_selector(|| "sidebar".into())
@@ -604,47 +610,37 @@ impl RenderOnce for Sidebar {
 }
 
 /// A worktree's header (G5): the branch in 11 pt semibold grey, ` · repo` when several repos
-/// are listed, and a faint dot while it has uncommitted changes. Right-click: its menu.
+/// are listed, and a faint dot while it has uncommitted changes. A click selects the worktree
+/// (Codex #2: even one with no tab); under the pointer it shows ⊕ and the collapse chevron
+/// ([`header_tools`]); right-click: its menu ([`header_menu`]).
 fn header(ctx: &Ctx, s: &SideSection, i: usize) -> impl IntoElement {
     let c = ctx.c;
     let label = s.label.clone();
     let (name, repo) = header_text(s);
-    let mut items = vec![("Show Changes", SidebarAction::OpenChanges(s.path.clone()))];
-    if let Some(root) = &s.repo_root {
-        if s.can_branch {
-            items.push(("New Worktree…", SidebarAction::NewWorktree(root.clone())));
-        }
-        if s.deletable {
-            items.push((
-                "Delete Worktree…",
-                SidebarAction::DeleteWorktree {
-                    repo: root.clone(),
-                    worktree: s.path.clone(),
-                },
-            ));
-        }
-        items.push((
-            "Remove Repo from Sidebar",
-            SidebarAction::RemoveRepo(root.clone()),
-        ));
-    }
-    items.push(("Refresh Repos", SidebarAction::Refresh));
     let strong = TextStyle::Strong(SIDE_HEAD_SIZE);
     let (l1, l2, l3, l4) = (label.clone(), label.clone(), label.clone(), label.clone());
+    let hovered = ctx.is_hovered(&Hovered::Head(s.path.clone()));
+    let select = ctx.emit(SidebarAction::SelectWorktree(s.path.clone()));
     div()
         .id(ElementId::NamedInteger("side-head".into(), i as u64))
         .debug_selector(move || format!("side-head:{l1}"))
         .relative()
         .flex_none()
         .h(px(SIDE_HEAD_H))
-        .on_mouse_down(MouseButton::Right, ctx.menu_on_right_click(items))
+        .cursor_pointer()
+        .on_hover(ctx.track_hover(Hovered::Head(s.path.clone())))
+        .on_click(move |_, window, cx| select(window, cx))
+        .on_mouse_down(
+            MouseButton::Right,
+            ctx.menu_on_right_click(header_menu(ctx.all, s)),
+        )
         .child(
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .left(px(SIDE_HEAD_X))
-                .right(px(PAD))
+                .right(px(if hovered { HEAD_TOOLS_W } else { PAD }))
                 .overflow_hidden()
                 .flex()
                 .items_center()
@@ -670,6 +666,195 @@ fn header(ctx: &Ctx, s: &SideSection, i: usize) -> impl IntoElement {
                     )
                 }),
         )
+        .when(hovered, |d| d.children(header_tools(ctx, s)))
+}
+
+/// The tab menu's and the header menu's entries' debug selector prefix (`side-menu:{label}`).
+pub const MENU: &str = "side-menu";
+/// Room the hovered header keeps at its right for ⊕ and the chevron.
+const HEAD_TOOLS_W: f32 = 52.0;
+/// The hover tools: their plate, glyph, and centres from the sidebar's right edge (Rex: ⊕ at
+/// x≈191 and the chevron at x≈215 in 232; a row's × at x≈213).
+pub const SIDE_TOOL: f32 = 20.0;
+const SIDE_TOOL_GLYPH: f32 = 12.0;
+pub const HEAD_ADD_RIGHT: f32 = 41.0;
+pub const HEAD_CHEVRON_RIGHT: f32 = 17.0;
+/// A row's ×: its plate (inside the capsule's right end) and its centre from the capsule's end.
+pub const ROW_CLOSE: f32 = 18.0;
+
+/// One hover tool: `glyph` centred `right` points from the sidebar's right edge in a row
+/// `h` tall; a click runs `action` (and never reaches the header or row under it).
+fn hover_tool(
+    ctx: &Ctx,
+    name: String,
+    glyph: Icon,
+    tip: &'static str,
+    (right, h, plate): (f32, f32, f32),
+    color: Rgba,
+    action: SidebarAction,
+) -> AnyElement {
+    let run = ctx.emit(action);
+    let hover = hsla(ctx.c.tool_plate);
+    let selector = name.clone();
+    div()
+        .id(SharedString::from(name))
+        .debug_selector(move || selector.clone())
+        .absolute()
+        .left(px(ctx.width - right - plate / 2.0))
+        .top(px((h - plate) / 2.0))
+        .size(px(plate))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            run(window, cx);
+        })
+        .tooltip(move |_, cx| crate::shell::tip(tip.into(), cx))
+        .child(icon(glyph, SIDE_TOOL_GLYPH, hsla(color)))
+        .into_any_element()
+}
+
+/// A hovered header's tools (Rex): ⊕ New Tab in Worktree and the collapse chevron (⌄ open,
+/// › collapsed).
+fn header_tools(ctx: &Ctx, s: &SideSection) -> Vec<AnyElement> {
+    let label = &s.label;
+    let (chevron, tip) = if s.collapsed {
+        (Icon::ChevronRight, "Expand")
+    } else {
+        (Icon::ChevronDown, "Collapse")
+    };
+    vec![
+        hover_tool(
+            ctx,
+            format!("side-head-add:{label}"),
+            Icon::Plus,
+            "New Tab in Worktree",
+            (HEAD_ADD_RIGHT, SIDE_HEAD_H, SIDE_TOOL),
+            ctx.c.head_tool,
+            SidebarAction::NewTabIn(s.path.clone()),
+        ),
+        hover_tool(
+            ctx,
+            format!("side-head-chevron:{label}"),
+            chevron,
+            tip,
+            (HEAD_CHEVRON_RIGHT, SIDE_HEAD_H, SIDE_TOOL),
+            ctx.c.head_tool,
+            SidebarAction::ToggleWorktreeCollapse(s.path.clone()),
+        ),
+    ]
+}
+
+/// The worktree header's menu (Rex's session menu, spec §3.2 / §11.2): New Tab in Worktree ─
+/// Rename Worktree… ─ Collapse / Expand, Show Changes, New Worktree… ─ Close All Tabs (the
+/// worktree stays) ─ Remove Repo from Sidebar, Refresh Repos, and Delete Worktree… last.
+pub fn header_menu(all: &SideList, s: &SideSection) -> Vec<Entry<SidebarAction>> {
+    let path = &s.path;
+    let has_tabs = all
+        .sections
+        .iter()
+        .find(|x| x.path == *path)
+        .is_some_and(|x| !x.rows.is_empty());
+    let mut e = vec![
+        Entry::item("New Tab in Worktree", SidebarAction::NewTabIn(path.clone())),
+        Entry::Separator,
+        Entry::item(
+            "Rename Worktree…",
+            SidebarAction::RenameWorktree(path.clone()),
+        ),
+        Entry::Separator,
+        Entry::item(
+            if s.collapsed { "Expand" } else { "Collapse" },
+            SidebarAction::ToggleWorktreeCollapse(path.clone()),
+        ),
+        Entry::item("Show Changes", SidebarAction::OpenChanges(path.clone())),
+    ];
+    if let (Some(root), true) = (&s.repo_root, s.can_branch) {
+        e.push(Entry::item(
+            "New Worktree…",
+            SidebarAction::NewWorktree(root.clone()),
+        ));
+    }
+    e.push(Entry::Separator);
+    e.push(Entry::item_if(
+        "Close All Tabs",
+        has_tabs,
+        SidebarAction::CloseWorktreeTabs(path.clone()),
+    ));
+    e.push(Entry::Separator);
+    if let Some(root) = &s.repo_root {
+        e.push(Entry::item(
+            "Remove Repo from Sidebar",
+            SidebarAction::RemoveRepo(root.clone()),
+        ));
+    }
+    e.push(Entry::item("Refresh Repos", SidebarAction::Refresh));
+    if let (Some(root), true) = (&s.repo_root, s.deletable) {
+        e.push(Entry::item(
+            "Delete Worktree…",
+            SidebarAction::DeleteWorktree {
+                repo: root.clone(),
+                worktree: path.clone(),
+            },
+        ));
+    }
+    e
+}
+
+/// A tab row's menu (Rex's tab menu, spec §3.2, G6): Rename Tab…, Mute Tab (Unmute Tab while
+/// muted), Mark as Unread ─ Move Tab Up / Down (greyed at the ends), Move into Current Tab
+/// (greyed on the current tab), Move to Worktree › (every other header) ─ Close Tab.
+pub fn tab_menu(
+    all: &SideList,
+    path: &Path,
+    tab: &SideTab,
+    muted: bool,
+) -> Vec<Entry<SidebarAction>> {
+    let op = |op: TabOp| SidebarAction::Tab {
+        worktree: path.to_owned(),
+        pane: tab.pane,
+        op,
+    };
+    let rows = all
+        .sections
+        .iter()
+        .find(|s| s.path == path)
+        .map_or(&[][..], |s| s.rows.as_slice());
+    let j = rows.iter().position(|r| r.pane == tab.pane).unwrap_or(0);
+    let current = all.selected().is_some() && !tab.selected;
+    let others = all
+        .sections
+        .iter()
+        .filter(|s| s.path != path)
+        .map(|s| {
+            let (name, repo) = header_text(s);
+            Entry::item(
+                format!("{name}{}", repo.unwrap_or_default()),
+                op(TabOp::MoveTo(s.path.clone())),
+            )
+        })
+        .collect();
+    vec![
+        Entry::item("Rename Tab…", op(TabOp::Rename)),
+        Entry::item(
+            if muted { "Unmute Tab" } else { "Mute Tab" },
+            op(TabOp::Mute),
+        ),
+        Entry::item("Mark as Unread", op(TabOp::MarkUnread)),
+        Entry::Separator,
+        Entry::item_if("Move Tab Up", j > 0, op(TabOp::MoveUp)),
+        Entry::item_if("Move Tab Down", j + 1 < rows.len(), op(TabOp::MoveDown)),
+        Entry::item_if("Move into Current Tab", current, op(TabOp::MoveIntoCurrent)),
+        Entry::submenu("Move to Worktree", others),
+        Entry::Separator,
+        Entry::item("Close Tab", op(TabOp::Close))
+            .shortcut(hint(Platform::CURRENT, Command::CloseTab)),
+    ]
 }
 
 /// Row `j` of section `i` (G4/G9): tile (stacked), title and cwd faded at the right, the
@@ -718,6 +903,7 @@ fn tab_row(
     let hover_fill = hsla(c.row_fill_hover);
     let k = key.clone();
     let capsule = cells.capsule;
+    let hovered = ctx.is_hovered(&Hovered::Tab(tab.pane));
     div()
         .id(ElementId::Name(format!("side-tab-{key}").into()))
         .debug_selector(move || format!("side-tab:{k}"))
@@ -727,6 +913,11 @@ fn tab_row(
         .h(px(SIDE_ROW_H))
         .cursor_pointer()
         .on_click(move |_, window, cx| select(window, cx))
+        .on_hover(ctx.track_hover(Hovered::Tab(tab.pane)))
+        .on_mouse_down(
+            MouseButton::Right,
+            ctx.menu_on_right_click(tab_menu(ctx.all, &s.path, tab, muted)),
+        )
         .when_some(tip, |d, text| {
             d.tooltip(move |_, cx| crate::shell::tip(text.clone(), cx))
         })
@@ -792,7 +983,10 @@ fn tab_row(
                     )
                 })
         })
-        .when(look.working, |d| {
+        .when(hovered, |d| {
+            d.child(row_close(ctx, s, tab, &key, selected, cells.capsule))
+        })
+        .when(look.working && !hovered, |d| {
             let k = key.clone();
             let color = hsla(if selected {
                 c.working_selected
@@ -808,6 +1002,40 @@ fn tab_row(
                     .child(working_dots(color, if still { None } else { Some(phase) })),
             )
         })
+}
+
+/// A hovered row's × (Rex, Codex #1): at the capsule's right end, over the working dots; a
+/// click closes the tab through the close flow (asks while an agent runs, ⇧⌘T undoes).
+fn row_close(
+    ctx: &Ctx,
+    s: &SideSection,
+    tab: &SideTab,
+    key: &str,
+    selected: bool,
+    capsule: Rect,
+) -> AnyElement {
+    let color = if selected {
+        ctx.c.row_text_selected
+    } else {
+        ctx.c.row_text
+    };
+    hover_tool(
+        ctx,
+        format!("side-tab-close:{key}"),
+        Icon::X,
+        "Close Tab",
+        (
+            ctx.width - capsule.max.x + ROW_CLOSE / 2.0 + 1.0,
+            SIDE_ROW_H,
+            ROW_CLOSE,
+        ),
+        color,
+        SidebarAction::Tab {
+            worktree: s.path.clone(),
+            pane: tab.pane,
+            op: TabOp::Close,
+        },
+    )
 }
 
 /// The icon tile in `r`: the tiles stacked behind it (one per extra pane, up to three), the
@@ -1145,66 +1373,6 @@ fn new_filter_field(
     field
 }
 
-/// The open right-click menu under the pointer.
-fn menu_popover(ctx: &Ctx, menu: Menu) -> AnyElement {
-    let theme = ctx.theme;
-    let highlight = hsla(theme.selection);
-    let close = {
-        let m = Rc::clone(ctx.menu);
-        let focus = ctx.focus.clone();
-        let view = ctx.view;
-        move |window: &mut Window, cx: &mut App| {
-            let Some(closed) = m.borrow_mut().take() else {
-                return;
-            };
-            // Give the keyboard back only if the menu still has it (an outside click may
-            // have focused something else on its way).
-            if focus.is_focused(window) {
-                match closed.restore {
-                    Some(r) => window.focus(&r, cx),
-                    None => window.blur(cx),
-                }
-            }
-            cx.notify(view);
-        }
-    };
-    let items = menu
-        .items
-        .into_iter()
-        .enumerate()
-        .map(|(i, (label, action))| {
-            let on = Rc::clone(ctx.on_action);
-            let close = close.clone();
-            div()
-                .id(ElementId::NamedInteger("side-menu".into(), i as u64))
-                .debug_selector(move || format!("side-menu:{label}"))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(RADIUS_SM))
-                .cursor_pointer()
-                .hover(move |s| s.bg(highlight))
-                .on_click(move |_, window, cx| {
-                    close(window, cx);
-                    on(action.clone(), window, cx);
-                })
-                .child(text(label, TextStyle::Side, theme.fg))
-        });
-    let anchor = Bounds::new(menu.at, size(px(0.), px(0.)));
-    let dismiss = close.clone();
-    popover(
-        anchor,
-        div()
-            .track_focus(&ctx.focus)
-            .p(px(crate::kit::popover::PAD))
-            .min_w(px(180.))
-            .flex()
-            .flex_col()
-            .children(items),
-    )
-    .on_dismiss(move |window, cx| dismiss(window, cx))
-    .into_any_element()
-}
-
 /// The sidebar's text/background pairs for `palette::contrast_pairs`.
 pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     let c = SideColors::of(theme);
@@ -1227,9 +1395,15 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
         ("sidebar empty title", c.title, c.bg),
         ("sidebar empty caption", c.caption, c.bg),
         ("sidebar shortcut", c.shortcut, c.bg),
-        ("sidebar menu entry", theme.fg, theme.card),
-        ("sidebar menu entry highlighted", theme.fg, theme.selection),
+        ("sidebar header tool", c.head_tool, c.bg),
+        ("sidebar header tool hovered", c.head_tool, c.tool_plate),
+        ("sidebar row close", c.row_text, c.row_fill_hover),
+        ("sidebar row close hovered", c.row_text, c.tool_plate),
+        ("sidebar row close selected", c.row_text_selected, c.capsule),
     ]
+    .into_iter()
+    .chain(crate::kit::menu::contrast_pairs(theme))
+    .collect()
 }
 
 #[cfg(test)]
@@ -1347,6 +1521,7 @@ mod tests {
             repo_root: None,
             can_branch: false,
             deletable: false,
+            collapsed: false,
             rows: Vec::new(),
         };
         assert_eq!(header_text(&s), ("feat/rex".into(), None));

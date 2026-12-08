@@ -171,6 +171,11 @@ pub enum Intent {
     DividerStart(DividerPlan),
     /// Open (`Some`) or close a narrow bar's `…` menu.
     Menu(Option<GroupId>),
+    /// A right-click on a pane header: its menu at that point (`header::pane_menu`).
+    PaneMenu(
+        gpui::Point<gpui::Pixels>,
+        Vec<crate::kit::menu::Entry<Intent>>,
+    ),
 }
 
 /// The intent sink element callbacks call.
@@ -189,6 +194,8 @@ pub struct UiState {
     pub geoms: Vec<GroupGeom>,
     /// A tab drag is live this frame (hover-only bars show, G5b).
     pub tab_drag: bool,
+    /// The pane header's right-click menu (Rex).
+    pub pane_menu: crate::kit::menu::MenuSlot<Intent>,
 }
 
 impl UiState {
@@ -644,6 +651,11 @@ impl Shell {
         self.sidebar.menu_open()
     }
 
+    /// The pane header menu's entries while it is open (empty when closed).
+    pub fn pane_menu_labels(&self) -> Vec<String> {
+        self.ui.pane_menu.labels()
+    }
+
     pub fn popover(&self) -> &Entity<QuotaPopover> {
         &self.popover
     }
@@ -760,6 +772,7 @@ impl Shell {
             self.launcher.update(cx, |l, cx| l.close(cx));
             self.popover.update(cx, |p, _| p.close());
             self.sidebar.close_menu(window, cx);
+            self.ui.pane_menu.close(window, cx);
             self.set_menu(None, window, cx);
         }
         if let Some(text) = dropped_skip_notice(skipped) {
@@ -899,6 +912,11 @@ impl Shell {
                 self.set_menu(g, window, cx);
                 return;
             }
+            Intent::PaneMenu(at, entries) => {
+                self.ui.pane_menu.open_at(at, entries, window, cx);
+                cx.notify();
+                return;
+            }
             _ => {}
         }
         if let Intent::Group(..) = intent {
@@ -927,7 +945,8 @@ impl Shell {
             | Intent::HoverBar(..)
             | Intent::ScrollBar(..)
             | Intent::DividerStart(_)
-            | Intent::Menu(_) => None,
+            | Intent::Menu(_)
+            | Intent::PaneMenu(..) => None,
         });
         if let Some(fx) = fx {
             effects::apply(self, fx, window, cx);
@@ -1240,6 +1259,7 @@ impl Shell {
         });
         free && !self.popover.read(cx).is_open()
             && !self.sidebar.menu_open()
+            && !self.ui.pane_menu.is_open()
             && self.ui.menu.is_none()
             && self.changes.is_none()
     }
@@ -1631,6 +1651,10 @@ impl Shell {
         if let Some(menu) = self.bar_menu(&layout, &act) {
             children.push(menu);
         }
+        let pick: Act = act.clone();
+        if let Some(menu) = self.ui.pane_menu.render("pane-menu", pick, window, cx) {
+            children.push(menu);
+        }
         // G8: the dialog band over everything but the popovers.
         if let Some(el) = self.band_element(win, window, cx) {
             children.push(el);
@@ -1787,6 +1811,7 @@ impl Shell {
                 && !others
                 && !self.popover.read(cx).is_open()
                 && !self.sidebar.menu_open()
+                && !self.ui.pane_menu.is_open()
                 && self.ui.menu.is_none();
             let handle = view.read(cx).focus_handle(cx);
             if free && !handle.is_focused(window) {

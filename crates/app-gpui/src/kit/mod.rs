@@ -12,6 +12,7 @@ pub mod dropdown;
 pub mod icon;
 pub mod logo;
 pub mod measure;
+pub mod menu;
 pub mod popover;
 pub mod radius;
 pub mod segmented;
@@ -34,4 +35,5 @@ pub fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
     dropdown::bind_keys(cx);
     popover::bind_keys(cx);
+    menu::bind_keys(cx);
 }

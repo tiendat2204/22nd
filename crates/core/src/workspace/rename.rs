@@ -10,7 +10,7 @@ use crate::launcher::{Confirm, Launcher, Prompt};
 use crate::models::tabs::{clean_label, display_title};
 use crate::workspace::commands::Effects;
 use crate::workspace::core::WorkspaceCore;
-use crate::workspace::panes::PaneId;
+use crate::workspace::panes::{PaneId, Tab};
 
 impl WorkspaceCore {
     /// Open the rename prompt for the focused tab, or (`pane`) its focused pane, under the
@@ -50,16 +50,23 @@ impl WorkspaceCore {
                 },
             }
         } else {
-            Prompt {
-                title: "Rename tab".to_owned(),
-                value: tab.label.clone().unwrap_or_default(),
-                // What the capsule says without a tab label: its focused pane's title.
-                placeholder: self.pane_title(session),
-                confirm: Confirm::RenameTab {
-                    worktree,
-                    panes: tab.leaves().into_iter().map(|(p, _)| p).collect(),
-                },
-            }
+            self.tab_rename_prompt(worktree, tab)?
+        })
+    }
+
+    /// The Rename Tab prompt for `tab` of `worktree` (the palette's, for the focused tab, and
+    /// the sidebar row menu's, for any tab).
+    pub(crate) fn tab_rename_prompt(&self, worktree: PathBuf, tab: &Tab) -> Option<Prompt> {
+        let session = tab.focused_session()?;
+        Some(Prompt {
+            title: "Rename tab".to_owned(),
+            value: tab.label.clone().unwrap_or_default(),
+            // What the capsule says without a tab label: its focused pane's title.
+            placeholder: self.pane_title(session),
+            confirm: Confirm::RenameTab {
+                worktree,
+                panes: tab.leaves().into_iter().map(|(p, _)| p).collect(),
+            },
         })
     }
 
@@ -70,6 +77,7 @@ impl WorkspaceCore {
         let (worktree, panes, pane): (PathBuf, Vec<PaneId>, Option<PaneId>) = match confirm {
             Confirm::RenameTab { worktree, panes } => (worktree, panes, None),
             Confirm::RenamePane { worktree, pane } => (worktree, vec![pane], Some(pane)),
+            Confirm::RenameWorktree { worktree } => return self.rename_worktree(&worktree, label),
         };
         let tab = self.layout.worktrees.get_mut(&worktree).and_then(|wt| {
             let (gid, i) = panes.iter().find_map(|p| wt.locate_pane(*p))?;

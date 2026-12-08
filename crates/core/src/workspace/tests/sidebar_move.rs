@@ -1,7 +1,7 @@
 //! Rex UI G7 through `WorkspaceCore`: a sidebar row dropped elsewhere
 //! (`SidebarAction::MoveTab`) reorders the tab within its worktree, or moves it to another
 //! worktree's list; the moved tab becomes the selected one, and the layout is saved. The
-//! daemon keeps the session's tag (see `WorkspaceCore::move_tab_to`).
+//! daemon keeps the session's tag (see `WorkspaceCore::drop_tab_row`).
 
 use std::path::Path;
 

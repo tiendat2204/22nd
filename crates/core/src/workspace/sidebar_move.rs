@@ -20,15 +20,19 @@
 
 use std::path::Path;
 
+use twenty2nd_proto::SessionId;
+
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::panes::PaneId;
+use crate::workspace::rex_menus::restore_active;
 
 impl WorkspaceCore {
-    /// Move the tab holding `pane` (in whatever worktree) to row `at` of worktree `dest`'s
-    /// list (rows counted before the move, every group in reading order; past the end
-    /// appends), then select it. False, with nothing changed, for an unknown pane or
-    /// worktree, a drop on the tab's own place, or while the epoch is unknown.
-    pub fn move_tab_to(&mut self, pane: PaneId, dest: &Path, at: usize) -> bool {
+    /// A dragged sidebar row of the tab holding `pane` (in whatever worktree) dropped at row
+    /// `at` of worktree `dest`'s list (rows counted before the move, every group in reading
+    /// order; past the end appends): reordered within its worktree, else moved across
+    /// ([`Self::move_tab_across`]); then it is selected. False, with nothing changed, for an
+    /// unknown pane or worktree, a drop on the tab's own place, or while the epoch is unknown.
+    pub fn drop_tab_row(&mut self, pane: PaneId, dest: &Path, at: usize) -> bool {
         if self.epoch_pending {
             return false;
         }
@@ -47,41 +51,71 @@ impl WorkspaceCore {
                 .get_mut(dest)
                 .expect("the pane was found there");
             let (to, slot) = wt.flat_slot(at);
-            wt.move_tab(from, index, to, slot)
+            let moved = wt.move_tab(from, index, to, slot);
+            if moved {
+                self.mark_changed();
+            }
+            moved
         } else {
-            let known =
-                self.snapshot.find(dest).is_some() || self.layout.worktrees.contains_key(dest);
-            if !known {
-                return false;
-            }
-            let src_wt = self
-                .layout
-                .worktrees
-                .get_mut(&src)
-                .expect("the pane was found there");
-            let Some(tab) = src_wt.remove_tab(from, index) else {
-                return false;
-            };
-            // As when its last tab closes: an emptied worktree keeps no entry (its header
-            // stays, with no rows).
-            if src_wt.is_empty() {
-                self.layout.worktrees.remove(&src);
-            }
-            let wt = self.layout.worktrees.entry(dest.to_owned()).or_default();
-            let (to, slot) = wt.flat_slot(at);
-            wt.insert_tab(to, slot, tab)
+            self.move_tab_across(pane, dest, Some(at))
         };
         if !moved {
             return false;
         }
-        self.mark_changed();
         self.focus_tab(dest, pane);
-        // Selecting attaches the worktree's sessions; when `dest` was already selected the
-        // moved one is attached here (attach is idempotent).
-        for id in self.sessions_of(dest) {
-            self.attach(id);
-        }
         self.reveal_selected = true;
+        true
+    }
+
+    /// The one move of a tab to another worktree (the row drag and the menu's "Move to
+    /// Worktree ›"): the tab holding `pane` leaves its worktree (which keeps no entry once
+    /// empty, as when its last tab closes; its header stays) for row `at` of `dest`'s list,
+    /// as its active tab, or (`None`) for the end of it, `dest`'s active tab staying. Its
+    /// sessions take its mute and are attached while `dest` is selected
+    /// ([`Self::moved_into`]); the selection is the caller's. False when the pane, or
+    /// `dest`, is unknown, or `dest` is the tab's own worktree.
+    pub(crate) fn move_tab_across(&mut self, pane: PaneId, dest: &Path, at: Option<usize>) -> bool {
+        let Some(src) = self
+            .layout
+            .worktrees
+            .iter()
+            .find(|(_, w)| w.locate_pane(pane).is_some())
+            .map(|(p, _)| p.clone())
+        else {
+            return false;
+        };
+        let known = self.snapshot.find(dest).is_some() || self.layout.worktrees.contains_key(dest);
+        if src == dest || !known {
+            return false;
+        }
+        let src_wt = self
+            .layout
+            .worktrees
+            .get_mut(&src)
+            .expect("the pane was found there");
+        let Some(tab) = src_wt.remove_tab(pane) else {
+            return false;
+        };
+        if src_wt.is_empty() {
+            self.layout.worktrees.remove(&src);
+        }
+        let ids: Vec<SessionId> = tab.leaves().into_iter().map(|(_, s)| s).collect();
+        let wt = self.layout.worktrees.entry(dest.to_owned()).or_default();
+        match at {
+            Some(at) => {
+                let (to, slot) = wt.flat_slot(at);
+                wt.insert_tab(to, slot, tab);
+            }
+            None => {
+                let focused = wt.focused;
+                let active = wt
+                    .active_tab()
+                    .and_then(|t| t.leaves().first().map(|l| l.0));
+                wt.push_tab(tab);
+                restore_active(wt, focused, active);
+            }
+        }
+        self.moved_into(dest, &ids);
         true
     }
 }

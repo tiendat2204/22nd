@@ -17,7 +17,7 @@ Branch `rx2-drag`, base `main` 780b137.
 
 - **Core.**
   - New `SidebarAction::MoveTab { pane, worktree, at }`, handled in `sidebar_action` by
-    `WorkspaceCore::move_tab_to` in the new file `workspace/sidebar_move.rs`.
+    `WorkspaceCore::drop_tab_row` in the new file `workspace/sidebar_move.rs`.
   - `at` is the row index in the target worktree's flat list (reading order, counted before the move).
   - New `WorktreeTabs` helpers: `flat_slot`, `remove_tab`, `insert_tab`.
   - A drop on the tab's own place is a no-op, with no layout write.
@@ -99,3 +99,20 @@ Gates:
 - gpui: fmt and clippy are clean; the full suite ran 565 passed, 1 failed (`--no-fail-fast`)
   - The failure is `flows::dock_badge_follows_a_matrix_change_at_once`, a timing test of the Dock badge that doesn't
     involve the sidebar. Run alone it passed twice and failed once (flaky under load).
+
+## Merge with main (task M, a0334de)
+
+- **`SidebarAction`.** M's `SelectWorktree`, `NewTabIn`, `RenameWorktree`, `ToggleWorktreeCollapse` and `Tab { op }`
+  (with `TabOp`) are kept alongside `MoveTab`, and `sidebar_action` handles both sets.
+- **`sidebar.rs`.** M's `state.menu.render(MENU, …)` is kept together with the dnd frame and `dnd.rows(...)`. The old
+  `menu_popover` lines are gone.
+- **One move.** There is now a single cross-worktree move, `WorkspaceCore::move_tab_across` in `sidebar_move.rs`. It
+  uses M's `remove_tab(pane)`; my `remove_tab(group, index)` is deleted.
+  - It runs M's `moved_into`, which carries the tab's mute and does the attach and detach.
+  - An emptied source worktree loses its layout entry.
+- **Its two callers.**
+  - The drag (`drop_tab_row`, renamed from `move_tab_to`) passes `Some(at)`, which makes the moved tab active, then
+    selects it.
+  - M's "Move to Worktree ›" (`rex_menus::move_tab_to`) passes `None`: the tab is appended at the end, the
+    destination's active tab stays, and the selection follows only when the moved tab was the current one.
+- **Unchanged:** M's Move Tab Up and Move Tab Down.
