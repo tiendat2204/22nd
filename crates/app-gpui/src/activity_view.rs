@@ -4,7 +4,7 @@
 //! second line. Click or Enter focuses the pane (in whatever worktree) and the mode stays;
 //! ↑ ↓ move the highlight; Esc leaves the mode (the [`ACTIVITY`] key context, whose focus the
 //! shell gives the list on entry, so no key of the mode reaches a terminal). The sidebar's
-//! head, counts and footer stay as they are.
+//! footer stays as it is.
 //!
 //! Colour (decision 11): the rows are neutral (the highlight is the `selection` plate, hover
 //! the `surface` one); only the status marks carry colour. A Running row's mark animates like
@@ -22,7 +22,7 @@ use gpui::{
 use twenty2nd_core::models::activity::ActivityRow;
 use twenty2nd_core::models::measure::TextStyle;
 use twenty2nd_core::models::sidebar::{
-    SidebarModel, COLS_H, GAP, MARK_W, PAD, ROW_INSET_X, ROW_INSET_Y, ROW_PAD_L, ROW_PAD_R,
+    SideList, COLS_H, GAP, MARK_W, PAD, ROW_INSET_X, ROW_INSET_Y, ROW_PAD_L, ROW_PAD_R,
 };
 use twenty2nd_design::fonts::cap_text;
 use twenty2nd_design::status::MarkKind;
@@ -36,7 +36,6 @@ use crate::kit::measure::font_for;
 use crate::kit::radius::RADIUS_SM;
 use crate::kit::status_mark::{status_mark, still_mark};
 use crate::sidebar::{line_height, sidebar, OnAction, SideColors, SidebarState};
-use crate::tab_status::SideStill;
 
 actions!(activity, [Up, Down, Open, Leave]);
 
@@ -92,8 +91,6 @@ pub struct ActivityList {
     /// The watched session (`focused_session_now`): its row's mark stands still, as its tab's
     /// does (G1).
     pub watched: Option<SessionId>,
-    /// The sidebar's still marks (G1): the Running count does not spin for the watched pane.
-    pub still: SideStill,
     /// The rows' scroll (the shell scrolls the highlighted row into view).
     pub scroll: ScrollHandle,
 }
@@ -126,26 +123,24 @@ impl ActivityColors {
             age: theme.dim,
             empty: theme.dim,
             fill_hover: c.row_fill_hover,
-            fill_highlight: c.row_fill_selected,
+            fill_highlight: theme.selection,
         }
     }
 }
 
-/// The sidebar in Activity mode, filled with `fill`: its head, counts and footer as always,
-/// `list` in place of the worktree list.
+/// The sidebar in Activity mode, filled with `fill`: its footer as always, `list` in place
+/// of the worktree list.
 pub fn render(
-    model: &SidebarModel,
+    model: &SideList,
     state: &SidebarState,
     theme: &Theme,
     on_action: OnAction,
     fill: Rgba,
-    mut list: ActivityList,
+    list: ActivityList,
 ) -> AnyElement {
     let width = state.width;
-    let still = std::mem::take(&mut list.still);
     sidebar(model, state, theme, on_action)
         .fill(fill)
-        .still(still)
         .list(list_element(list, theme, width))
         .into_any_element()
 }
@@ -175,7 +170,6 @@ fn list_element(list: ActivityList, theme: &Theme, width: f32) -> AnyElement {
         on,
         phase,
         watched,
-        still: _,
         scroll,
     } = list;
     let cap = font_for(TextStyle::Cap).1;

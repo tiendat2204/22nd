@@ -463,10 +463,393 @@ pub fn fit_widths(natural: &[f32], room: f32) -> Vec<f32> {
     out
 }
 
+/// One tab as a row of the Rex-style sidebar (gpui, G4): its title, the cwd after it, the
+/// program kind for the icon tile, how many panes it holds and its status mark.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideTab {
+    /// The tab's first pane: a click selects the worktree and focuses the tab through it.
+    pub pane: PaneId,
+    /// The primary text: the program (`zsh`), or the whole title of a labelled or agent tab.
+    pub title: String,
+    /// The focused pane's directory, `~`-shortened, drawn dim after the title; `None` when
+    /// the title is a label or an agent's own title.
+    pub cwd: Option<String>,
+    /// The focused pane runs an agent: its tile is the agent tile.
+    pub agent: bool,
+    /// The tab's panes (the tile's stack: one tile per pane, up to [`TILE_STACK_MAX`]).
+    pub panes: usize,
+    /// The tab's status mark (`tabs::capsule_mark`, so the rows and the capsules agree).
+    pub mark: Option<MarkKind>,
+    /// The selected worktree's active tab (of its focused group).
+    pub selected: bool,
+}
+
+impl SideTab {
+    /// The row's whole text, for the filter and tooltips: `title cwd`.
+    pub fn text(&self) -> String {
+        match &self.cwd {
+            Some(cwd) => format!("{} {cwd}", self.title),
+            None => self.title.clone(),
+        }
+    }
+}
+
+/// One worktree (or loose folder) of the Rex-style sidebar: its header and its tab rows,
+/// every tab group flattened in reading order (owner answer 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideSection {
+    pub path: PathBuf,
+    /// The branch; the directory name when detached or not git; `~/path` for a loose folder.
+    pub label: String,
+    /// The repo's name, only while the sidebar holds more than one repo (`branch · repo`).
+    pub repo: Option<String>,
+    /// Uncommitted changes: a faint dot after the label (owner answer 3).
+    pub dirty: bool,
+    /// The repo it belongs to (`None`: a loose folder), and whether that repo can branch
+    /// (git) and this worktree can be deleted (not a main worktree): the header's menu.
+    pub repo_root: Option<PathBuf>,
+    pub can_branch: bool,
+    pub deletable: bool,
+    pub rows: Vec<SideTab>,
+}
+
+/// The Rex-style sidebar's list (gpui, G3): a header per worktree, a row per tab. Nothing
+/// else: no head, counts, captions or add-repo row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SideList {
+    pub sections: Vec<SideSection>,
+    /// Scroll the selected row into view (the selection moved by keyboard).
+    pub reveal_selected: bool,
+    /// The repo the footer's New worktree branches from: the selected worktree's, else the
+    /// first git repo; `None` without a git repo.
+    pub new_worktree: Option<PathBuf>,
+}
+
+/// The Rex-style sidebar's geometry (spec §3.1), in points from the sidebar's left edge.
+/// A worktree header's height and a tab row's pitch.
+pub const SIDE_HEAD_H: f32 = 32.0;
+pub const SIDE_ROW_H: f32 = 32.0;
+/// The header label's x and size (semibold).
+pub const SIDE_HEAD_X: f32 = 20.0;
+pub const SIDE_HEAD_SIZE: f32 = 11.0;
+/// The selected row's capsule: 30 tall, 10 in from both edges, fully round.
+pub const SIDE_CAPSULE_H: f32 = 30.0;
+pub const SIDE_CAPSULE_INSET: f32 = 10.0;
+/// The icon tile: 22 square at x 19.
+pub const SIDE_TILE: f32 = 22.0;
+pub const SIDE_TILE_X: f32 = 19.0;
+/// A stacked tile peeks out this far above the one in front of it, and is this much
+/// narrower on each side.
+pub const SIDE_STACK_STEP: f32 = 2.0;
+/// The title's x (Rex: 47).
+pub const SIDE_TITLE_X: f32 = 47.0;
+/// The trailing cell (working dots), ending this far inside the capsule's right end.
+pub const SIDE_TRAIL_W: f32 = 22.0;
+pub const SIDE_TRAIL_PAD: f32 = 8.0;
+/// The fade over a title's last points (Rex fades, never an ellipsis).
+pub const SIDE_FADE_W: f32 = 24.0;
+/// The status dot on the tile's top-right corner, and the ring that cuts it out.
+pub const SIDE_DOT: f32 = 7.0;
+pub const SIDE_DOT_RING: f32 = 1.5;
+/// The footer: its height, its buttons, and their centres from the left edge (filter) and
+/// from the right edge (Add repo, then New worktree; Rex x 25 | 185, 215 in 232).
+pub const SIDE_FOOT_H: f32 = 44.0;
+pub const SIDE_FOOT_BTN: f32 = 26.0;
+pub const SIDE_FOOT_LEFT: f32 = 25.0;
+pub const SIDE_FOOT_RIGHT: f32 = 17.0;
+pub const SIDE_FOOT_PITCH: f32 = 30.0;
+/// The filter field, open: as wide as this (Rex: about 160), never past the buttons.
+pub const SIDE_FILTER_W: f32 = 160.0;
+
+/// A row of the Rex-style list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideRow {
+    /// `sections[i]`'s header.
+    Head(usize),
+    /// `sections[i].rows[j]`.
+    Tab(usize, usize),
+}
+
+/// The list's rows from `top`, each with its y range: per section its header, then its tab
+/// rows.
+pub fn side_layout(top: f32, list: &SideList) -> Vec<(SideRow, (f32, f32))> {
+    let mut out = Vec::new();
+    let mut y = top;
+    for (i, s) in list.sections.iter().enumerate() {
+        out.push((SideRow::Head(i), (y, y + SIDE_HEAD_H)));
+        y += SIDE_HEAD_H;
+        for j in 0..s.rows.len() {
+            out.push((SideRow::Tab(i, j), (y, y + SIDE_ROW_H)));
+            y += SIDE_ROW_H;
+        }
+    }
+    out
+}
+
+/// A tab row's parts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SideCells {
+    /// The selected capsule (and the hover fill).
+    pub capsule: Rect,
+    /// The icon tile in front (the stack peeks out above it).
+    pub tile: Rect,
+    /// The title and cwd, up to the trailing cell.
+    pub title: Rect,
+    /// The working dots.
+    pub trail: Rect,
+}
+
+/// The parts of tab row `row` (the sidebar's width, one [`SIDE_ROW_H`] tall).
+pub fn side_cells(row: Rect) -> SideCells {
+    let cy = row.center().y;
+    let capsule = Rect::from_min_max(
+        pos2(row.min.x + SIDE_CAPSULE_INSET, cy - SIDE_CAPSULE_H / 2.0),
+        pos2(
+            (row.max.x - SIDE_CAPSULE_INSET).max(row.min.x + SIDE_CAPSULE_INSET),
+            cy + SIDE_CAPSULE_H / 2.0,
+        ),
+    );
+    let tile = Rect::from_min_size(
+        pos2(row.min.x + SIDE_TILE_X, cy - SIDE_TILE / 2.0),
+        vec2(SIDE_TILE, SIDE_TILE),
+    );
+    let trail_right = capsule.max.x - SIDE_TRAIL_PAD;
+    let trail = Rect::from_min_max(
+        pos2(trail_right - SIDE_TRAIL_W, row.min.y),
+        pos2(trail_right, row.max.y),
+    );
+    let title_x = row.min.x + SIDE_TITLE_X;
+    let title = Rect::from_min_max(
+        pos2(title_x, row.min.y),
+        pos2(trail.min.x.max(title_x), row.max.y),
+    );
+    SideCells {
+        capsule,
+        tile,
+        title,
+        trail,
+    }
+}
+
+/// The footer's buttons in `foot`: the filter (left), New worktree and Add repo (right).
+pub fn side_footer(foot: Rect) -> (Rect, Rect, Rect) {
+    let cy = foot.center().y;
+    let at = |cx: f32| {
+        Rect::from_min_size(
+            pos2(cx - SIDE_FOOT_BTN / 2.0, cy - SIDE_FOOT_BTN / 2.0),
+            vec2(SIDE_FOOT_BTN, SIDE_FOOT_BTN),
+        )
+    };
+    let add = at(foot.max.x - SIDE_FOOT_RIGHT);
+    let new = at(foot.max.x - SIDE_FOOT_RIGHT - SIDE_FOOT_PITCH);
+    let filter = at(foot.min.x + SIDE_FOOT_LEFT);
+    (filter, new, add)
+}
+
+/// The open filter field: a capsule from the filter button's left edge, [`SIDE_FILTER_W`]
+/// wide, stopping short of New worktree.
+pub fn side_filter_field(foot: Rect) -> Rect {
+    let (filter, new, _) = side_footer(foot);
+    let right = (filter.min.x + SIDE_FILTER_W).min(new.min.x - 4.0);
+    Rect::from_min_max(filter.min, pos2(right.max(filter.max.x), filter.max.y))
+}
+
+/// The most tiles a row's stack shows (Rex: "up to 3 in vertical tabs").
+pub const TILE_STACK_MAX: usize = 3;
+
+/// The tiles a tab of `panes` panes stacks: one per pane, at least one, at most
+/// [`TILE_STACK_MAX`].
+pub fn tile_stack(panes: usize) -> usize {
+    panes.clamp(1, TILE_STACK_MAX)
+}
+
+impl SideList {
+    /// No worktree and no folder yet (the empty state takes the list's place).
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty()
+    }
+
+    /// The list with only the rows whose text holds `query` (case-insensitive); a section
+    /// whose header matches keeps every row. Sections left without rows go, unless their
+    /// header matched. An empty query keeps everything.
+    pub fn filtered(&self, query: &str) -> SideList {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.clone();
+        }
+        let hit = |s: &str| s.to_lowercase().contains(&q);
+        let sections = self
+            .sections
+            .iter()
+            .filter_map(|s| {
+                let head = hit(&s.label) || s.repo.as_deref().is_some_and(hit);
+                let rows: Vec<SideTab> = if head {
+                    s.rows.clone()
+                } else {
+                    s.rows.iter().filter(|r| hit(&r.text())).cloned().collect()
+                };
+                (head || !rows.is_empty()).then(|| SideSection { rows, ..s.clone() })
+            })
+            .collect();
+        SideList {
+            sections,
+            reveal_selected: self.reveal_selected,
+            new_worktree: self.new_worktree.clone(),
+        }
+    }
+
+    /// The selected row as (section, row), if it is in the list.
+    pub fn selected(&self) -> Option<(usize, usize)> {
+        self.sections
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.rows.iter().position(|r| r.selected).map(|j| (i, j)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use twenty2nd_design::theme::{contrast, dark, light};
+
+    fn side_tab(pane: u64, title: &str, cwd: Option<&str>) -> SideTab {
+        SideTab {
+            pane: PaneId(pane),
+            title: title.into(),
+            cwd: cwd.map(Into::into),
+            agent: false,
+            panes: 1,
+            mark: None,
+            selected: false,
+        }
+    }
+
+    fn side_list() -> SideList {
+        let section = |label: &str, rows| SideSection {
+            path: format!("/r/{label}").into(),
+            label: label.into(),
+            repo: None,
+            dirty: false,
+            repo_root: None,
+            can_branch: false,
+            deletable: false,
+            rows,
+        };
+        SideList {
+            sections: vec![
+                section(
+                    "main",
+                    vec![
+                        side_tab(1, "zsh", Some("~/code/22nd")),
+                        side_tab(2, "Claude Code", None),
+                    ],
+                ),
+                section("feat/rex", vec![side_tab(3, "cargo", Some("~/code/app"))]),
+                section("empty", vec![]),
+            ],
+            reveal_selected: false,
+            new_worktree: None,
+        }
+    }
+
+    #[test]
+    fn side_tab_text_is_title_then_cwd() {
+        assert_eq!(side_tab(1, "zsh", Some("~")).text(), "zsh ~");
+        assert_eq!(side_tab(1, "Claude Code", None).text(), "Claude Code");
+    }
+
+    #[test]
+    fn tile_stack_counts_panes_up_to_three() {
+        assert_eq!(
+            [0, 1, 2, 3, 7].map(tile_stack),
+            [1, 1, 2, 3, TILE_STACK_MAX]
+        );
+    }
+
+    #[test]
+    fn filter_keeps_matching_rows_and_matching_headers() {
+        let list = side_list();
+        assert_eq!(list.filtered(""), list);
+        assert_eq!(list.filtered("  "), list);
+        // A row match (in the cwd, any case) keeps that row and its header only.
+        let f = list.filtered("APP");
+        assert_eq!(f.sections.len(), 1);
+        assert_eq!(f.sections[0].label, "feat/rex");
+        assert_eq!(f.sections[0].rows.len(), 1);
+        let f = list.filtered("claude");
+        assert_eq!(f.sections.len(), 1);
+        assert_eq!(f.sections[0].rows[0].title, "Claude Code");
+        // A header match keeps all of its rows, even none.
+        let f = list.filtered("mai");
+        assert_eq!(f.sections[0].rows.len(), 2);
+        let f = list.filtered("empty");
+        assert_eq!(f.sections.len(), 1);
+        assert!(f.sections[0].rows.is_empty());
+        assert!(list.filtered("nothing-like-it").is_empty());
+    }
+
+    #[test]
+    fn side_layout_puts_rows_under_their_header_on_a_32_pt_pitch() {
+        let list = side_list();
+        let rows = side_layout(10.0, &list);
+        let kinds: Vec<SideRow> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(
+            kinds,
+            [
+                SideRow::Head(0),
+                SideRow::Tab(0, 0),
+                SideRow::Tab(0, 1),
+                SideRow::Head(1),
+                SideRow::Tab(1, 0),
+                SideRow::Head(2),
+            ]
+        );
+        for (k, (_, (a, b))) in rows.iter().enumerate() {
+            assert_eq!(*a, 10.0 + 32.0 * k as f32);
+            assert_eq!(b - a, 32.0);
+        }
+    }
+
+    #[test]
+    fn side_cells_follow_rex() {
+        let row = r(0.0, 100.0, 232.0, 132.0);
+        let c = side_cells(row);
+        // The capsule: 30 tall, centred, x 10..222 (10 in from both edges).
+        assert_eq!(c.capsule, r(10.0, 101.0, 222.0, 131.0));
+        assert_eq!(c.capsule.height() / 2.0, 15.0, "fully round");
+        // The tile: 22 at x 19..41, centred; the title from x 47 to the trail.
+        assert_eq!(c.tile, r(19.0, 105.0, 41.0, 127.0));
+        assert_eq!(c.title.min.x, 47.0);
+        assert_eq!(c.title.max.x, c.trail.min.x);
+        assert_eq!(c.trail.max.x, c.capsule.max.x - SIDE_TRAIL_PAD);
+        // Too narrow: nothing runs backwards.
+        let c = side_cells(r(0.0, 0.0, 30.0, 32.0));
+        assert!(c.capsule.width() >= 0.0 && c.title.width() >= 0.0);
+    }
+
+    #[test]
+    fn side_footer_buttons_sit_at_rex_positions() {
+        let foot = r(0.0, 900.0, 232.0, 944.0);
+        let (filter, new, add) = side_footer(foot);
+        assert_eq!(filter.center().x, 25.0);
+        assert_eq!(new.center().x, 185.0);
+        assert_eq!(add.center().x, 215.0);
+        for b in [filter, new, add] {
+            assert_eq!(b.center().y, foot.center().y);
+            assert_eq!(b.width(), SIDE_FOOT_BTN);
+        }
+        let field = side_filter_field(foot);
+        assert_eq!(field.min.x, filter.min.x);
+        assert!(field.max.x <= new.min.x, "{field:?} runs into {new:?}");
+    }
+
+    #[test]
+    fn selected_finds_the_selected_row() {
+        let mut list = side_list();
+        assert_eq!(list.selected(), None);
+        list.sections[1].rows[0].selected = true;
+        assert_eq!(list.selected(), Some((1, 0)));
+    }
 
     #[test]
     fn totals_count_rows() {

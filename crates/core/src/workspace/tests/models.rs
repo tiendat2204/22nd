@@ -844,3 +844,174 @@ fn pane_ports_need_the_feature() {
     r.backend.set_ports(id, Vec::new());
     assert!(r.core.pane_ports(id).is_empty());
 }
+
+/// Rex sidebar (G3): a header per worktree with its branch, a row per tab of every worktree
+/// (not only the selected one), the selected worktree's active tab selected; a plain shell
+/// reads `program cwd`, an agent its own title.
+#[test]
+fn side_list_has_a_header_per_worktree_and_a_row_per_tab() {
+    let mut r = Rig::new();
+    r.command(Command::NewTab);
+    r.select("/r/app-x");
+    r.select("/r/app");
+    let list = r.core.side_list();
+    let heads: Vec<(&str, Option<&str>)> = list
+        .sections
+        .iter()
+        .map(|s| (s.label.as_str(), s.repo.as_deref()))
+        .collect();
+    // One repo: the branch alone, no `· repo`.
+    assert_eq!(heads, [("main", None), ("x", None)]);
+    assert_eq!(list.sections[0].path, Path::new("/r/app"));
+    assert_eq!(list.sections[0].rows.len(), 2);
+    assert_eq!(
+        list.sections[1].rows.len(),
+        1,
+        "an unselected worktree's tab"
+    );
+    let selected: Vec<Vec<bool>> = list
+        .sections
+        .iter()
+        .map(|s| s.rows.iter().map(|t| t.selected).collect())
+        .collect();
+    assert_eq!(selected, [vec![false, true], vec![false]]);
+    assert_eq!(list.selected(), Some((0, 1)));
+    let tabs: Vec<_> = r.wt().tabs().cloned().collect();
+    let row = &list.sections[0].rows[0];
+    assert_eq!(row.pane, tabs[0].leaves()[0].0);
+    assert_eq!(row.panes, 1);
+    assert!(!row.agent);
+    let id = tabs[0].focused_session().unwrap();
+    assert_eq!(row.title, r.core.name_of(id), "the program");
+    assert_eq!(
+        row.cwd.as_deref(),
+        Some("/r/app"),
+        "no OSC 7 yet: the worktree"
+    );
+    // OSC 7 moved the shell: the row follows.
+    r.core
+        .layout
+        .pane_cwd
+        .insert(tabs[0].focused.0, "/r/app/src".into());
+    assert_eq!(
+        r.core.side_list().sections[0].rows[0].cwd.as_deref(),
+        Some("/r/app/src")
+    );
+    // An agent: its own title, no cwd, the agent tile, and its mark.
+    {
+        let info = r.core.infos.get_mut(&id).unwrap();
+        info.title = Some("fix the bug".into());
+        info.status.agent = Some(AgentKind::Claude);
+        info.status.state = ProtoState::Running;
+    }
+    r.core.update_pane_statuses(None, 0.0);
+    let row = r.core.side_list().sections[0].rows[0].clone();
+    assert_eq!((row.title.as_str(), row.cwd), ("fix the bug", None));
+    assert!(row.agent);
+    assert_eq!(row.mark, Some(MarkKind::Running));
+    // "Status on tabs" off: no marks, as on the capsules.
+    lock_settings(&r.core.settings).status_on_tabs = false;
+    r.core.refresh_prefs();
+    assert_eq!(r.core.side_list().sections[0].rows[0].mark, None);
+}
+
+/// Owner answer 2: tab groups are flattened, group by group in reading order.
+#[test]
+fn side_list_flattens_tab_groups() {
+    let r = Rig::two_groups();
+    let panes: Vec<_> = r.wt().tabs().map(|t| t.leaves()[0].0).collect();
+    let list = r.core.side_list();
+    let section = list
+        .sections
+        .iter()
+        .find(|s| Some(&s.path) == r.core.layout.selected.as_ref())
+        .unwrap();
+    assert_eq!(
+        section.rows.iter().map(|t| t.pane).collect::<Vec<_>>(),
+        panes
+    );
+    // Only the focused group's active tab is selected.
+    assert_eq!(section.rows.iter().filter(|t| t.selected).count(), 1);
+}
+
+/// A split tab stacks a tile per pane (the count is the tab's leaves).
+#[test]
+fn side_list_counts_a_tabs_panes() {
+    let mut r = Rig::new();
+    r.command(Command::SplitRight);
+    let row = r.core.side_list().sections[0].rows[0].clone();
+    assert_eq!(row.panes, 2);
+    assert_eq!(crate::models::sidebar::tile_stack(row.panes), 2);
+}
+
+/// G3 + owner answer 3: `branch · repo` only with several repos; the dirty flag follows the
+/// worktree's uncommitted files.
+#[test]
+fn side_list_names_the_repo_only_when_several_and_marks_dirty() {
+    use twenty2nd_client::{MemoryWorkspace, Repo, RepoKind, WorktreeStatus};
+    let ws = std::sync::Arc::new(MemoryWorkspace::new(vec![
+        (
+            Repo {
+                name: "app".into(),
+                root: "/r/app".into(),
+                kind: RepoKind::Git,
+            },
+            vec![
+                super::rig::worktree("/r/app", "main", true),
+                super::rig::worktree("/r/app-x", "x", false),
+            ],
+        ),
+        (
+            Repo {
+                name: "lib".into(),
+                root: "/r/lib".into(),
+                kind: RepoKind::Git,
+            },
+            vec![super::rig::worktree("/r/lib", "main", true)],
+        ),
+    ]));
+    ws.set_status(
+        Path::new("/r/app-x"),
+        WorktreeStatus {
+            branch: Some("x".into()),
+            dirty_files: 2,
+            ..WorktreeStatus::default()
+        },
+    );
+    let mut r = Rig::on(ws);
+    r.until(|c| {
+        c.side_list()
+            .sections
+            .iter()
+            .any(|s| s.path == Path::new("/r/app-x") && s.dirty)
+    });
+    let list = r.core.side_list();
+    let heads: Vec<(&str, Option<&str>, bool)> = list
+        .sections
+        .iter()
+        .map(|s| (s.label.as_str(), s.repo.as_deref(), s.dirty))
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            ("main", Some("app"), false),
+            ("x", Some("app"), true),
+            ("main", Some("lib"), false),
+        ]
+    );
+}
+
+/// The header menu's facts and the footer's New worktree repo.
+#[test]
+fn side_list_knows_each_headers_repo_and_the_new_worktree_repo() {
+    let r = Rig::new();
+    let list = r.core.side_list();
+    let facts: Vec<(Option<&Path>, bool, bool)> = list
+        .sections
+        .iter()
+        .map(|s| (s.repo_root.as_deref(), s.can_branch, s.deletable))
+        .collect();
+    let app = Some(Path::new("/r/app"));
+    assert_eq!(facts, [(app, true, false), (app, true, true)]);
+    assert_eq!(list.new_worktree.as_deref(), app);
+}

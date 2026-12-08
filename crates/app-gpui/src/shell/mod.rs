@@ -1457,7 +1457,7 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model, activity, (blocked, side_still, tab_status)) =
+        let (layout, side_model, status_model, activity, (side_list, tab_status)) =
             self.core.with_mut(|core| {
                 core.refresh_prefs();
                 set_ui_text_size(core.prefs.ui_text_size);
@@ -1471,27 +1471,20 @@ impl Shell {
                 };
                 let layout = groups::plan(core, &input, ui);
                 let model = core.sidebar_model();
+                // G3: the Rex sidebar's list (it reads the reveal before it is taken).
+                let side_list = core.side_list();
                 core.take_reveal();
                 let (h, m, _) = twenty2nd_core::models::clock::local_time();
                 let status = core.status_line_model(&model, now_unix(), (h, m));
-                // G1: the sidebar rows' tooltips (blocked messages per worktree).
-                let blocked = crate::tab_status::blocked_messages(core);
-                let still = crate::tab_status::side_still(core);
-                // F2: the tab rows' pie, still marks and blocked messages.
-                let tab_status = crate::tab_status::side_tabs(core, &model.tabs);
+                // G1: the sidebar rows' pie, still marks, mute and blocked messages.
+                let tab_status = crate::tab_status::side_rows(core, &side_list);
                 // G7: the Activity rows (aged on the run clock) and the highlighted one.
                 let activity = core.activity_mode().then(|| {
                     let rows = core.activity_list(core.clock(now));
                     let highlight = core.activity_highlight_in(&rows);
                     (rows, highlight, core.focused_session_now())
                 });
-                (
-                    layout,
-                    model,
-                    status,
-                    activity,
-                    (blocked, still, tab_status),
-                )
+                (layout, model, status, activity, (side_list, tab_status))
             });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
@@ -1601,15 +1594,12 @@ impl Shell {
                     }),
                     phase,
                     watched,
-                    still: side_still,
                     scroll: self.activity_scroll.clone(),
                 };
-                crate::activity_view::render(&side_model, &self.sidebar, theme, on, fill, list)
+                crate::activity_view::render(&side_list, &self.sidebar, theme, on, fill, list)
             } else {
-                sidebar(&side_model, &self.sidebar, theme, on)
+                sidebar(&side_list, &self.sidebar, theme, on)
                     .fill(fill)
-                    .blocked(blocked)
-                    .still(side_still)
                     .tab_status(tab_status)
                     .into_any_element()
             };

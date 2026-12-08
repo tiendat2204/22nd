@@ -72,8 +72,8 @@ fn add_repo_shows_the_picker_from_the_key_the_palette_and_the_sidebar() {
     h.type_text("add repo");
     h.keys("enter");
     assert_eq!(picker.shown.get(), 2, "the palette's Add repo");
-    h.click_on("add-repo");
-    assert_eq!(picker.shown.get(), 3, "the sidebar's + add repo");
+    h.click_on("side-add-repo");
+    assert_eq!(picker.shown.get(), 3, "the sidebar footer's Add repo");
     assert!(h.core(|c| c.dialog.is_none()));
 }
 
@@ -194,8 +194,8 @@ fn the_empty_sidebar_offers_add_repo_which_shows_the_picker() {
     let mut h = open(ws.clone(), &picker);
     assert!(h.has_element("side-empty"));
     assert!(
-        !h.has_element("add-repo-row"),
-        "the button replaces the row"
+        h.has_element("side-add-repo"),
+        "the footer keeps its Add repo"
     );
     picker.answer(Some(vec![PathBuf::from("/r/first")]));
     h.click_on("side-empty-add");
@@ -205,7 +205,7 @@ fn the_empty_sidebar_offers_add_repo_which_shows_the_picker() {
     });
     h.settle();
     assert!(!h.has_element("side-empty"), "the list takes its place");
-    assert!(h.has_element("add-repo-row"));
+    assert!(h.has_element("side-head:first") || h.has_element("side-list"));
 }
 
 #[test]

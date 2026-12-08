@@ -39,6 +39,13 @@ color.key_rule = #09090b38        # sheet-a .btn .k border-left rgba(9,9,11,.22)
 color.busy_stripe = #09090b4d     # sheet-a .btn.busy stripes rgba(9,9,11,.30)
 color.scrim = #09090b96           # band dim over the window behind it, rgba(9,9,11,.59)
 color.drop_zone = #fafafa14       # M5 tab groups: where a dragged tab lands, fg at 8 %
+# Rex-style sidebar (docs/research/2026-12-08-rex-ui-spec.md §3.1, observed): the selected
+# row's capsule and its 1 px top highlight, the icon tile. Light keeps the roles in grey.
+color.side_capsule = #45484b      # Rex selected tab row fill
+color.side_capsule_edge = #6a6e71 # Rex selected row's glass top edge
+color.side_capsule_light = #d4d6da # light: the capsule
+color.side_tile = #2b2e32         # Rex icon tile fill
+color.side_tile_light = #dcdde2   # light: the icon tile
 
 # Type
 font.body_size = 13               # ui-2 html, body font size

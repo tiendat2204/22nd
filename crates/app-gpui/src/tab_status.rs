@@ -1,12 +1,9 @@
-//! Program status on the tab capsules, the pane headers and the sidebar row tooltips (G1):
-//! the blocked message as a Waiting tab's title, the Error mark, the progress pie, and a still
+//! Program status on the tab capsules, the pane headers and the sidebar's tab rows (G1): the
+//! blocked message as a Waiting tab's title, the Error mark, the progress pie, and a still
 //! mark for the pane being watched. Read from core's [`WorkspaceCore::attention`] (S8) inside
 //! the shell's layout step, so it follows the SharedCore rule like the rest of the layout.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-
-use twenty2nd_core::models::sidebar::TabRow;
+use twenty2nd_core::models::sidebar::SideList;
 use twenty2nd_core::workspace::pane_status::PaneStatus;
 use twenty2nd_core::workspace::panes::Tab;
 use twenty2nd_core::workspace::WorkspaceCore;
@@ -93,96 +90,34 @@ pub fn pane_extras(
     (msg, progress)
 }
 
-/// Every worktree's blocked messages (its sidebar row's tooltip), in tab order.
-pub fn blocked_messages(core: &WorkspaceCore) -> BTreeMap<PathBuf, Vec<String>> {
-    core.layout
-        .worktrees
-        .iter()
-        .map(|(path, wt)| {
-            let msgs = wt
-                .tabs()
-                .flat_map(|t| t.leaves())
-                .filter_map(|(_, s)| blocked_msg(core, s))
-                .collect();
-            (path.clone(), msgs)
-        })
-        .filter(|(_, v): &(PathBuf, Vec<String>)| !v.is_empty())
-        .collect()
-}
-
-/// The sidebar's tab rows' extras (F2), in `rows` order: what each tab's capsule shows beyond
-/// core's row (the progress pie, the still mark, the blocked message), by the same
-/// [`tab_status`]. A row whose tab is gone gets none.
-pub fn side_tabs(core: &WorkspaceCore, rows: &[TabRow]) -> Vec<TabStatus> {
-    let Some(wt) = core
-        .layout
-        .selected
-        .as_ref()
-        .and_then(|s| core.layout.worktrees.get(s))
-    else {
-        return vec![TabStatus::default(); rows.len()];
-    };
+/// The Rex sidebar's rows' extras, `[section][row]` in `list`'s order: what each tab's
+/// capsule shows beyond core's row (the progress pie, the still mark, the mute, the blocked
+/// message), by the same [`tab_status`]. A row whose tab is gone gets none.
+pub fn side_rows(core: &WorkspaceCore, list: &SideList) -> Vec<Vec<TabStatus>> {
     let watched = core.focused_session_now();
-    rows.iter()
-        .map(|row| {
-            wt.tabs()
-                .find(|t| t.leaves().first().map(|l| l.0) == Some(row.pane))
-                .map(|t| tab_status(core, t, core.tab_info(t).status, watched))
-                .unwrap_or_default()
+    list.sections
+        .iter()
+        .map(|s| {
+            let wt = core.layout.worktrees.get(&s.path);
+            s.rows
+                .iter()
+                .map(|row| {
+                    wt.and_then(|wt| {
+                        wt.tabs()
+                            .find(|t| t.leaves().first().map(|l| l.0) == Some(row.pane))
+                    })
+                    .map(|t| tab_status(core, t, core.tab_info(t).status, watched))
+                    .unwrap_or_default()
+                })
+                .collect()
         })
         .collect()
 }
 
-/// The longest line of a worktree row's tooltip, in characters (a message is up to 2048).
+/// The longest line of a message tooltip, in characters (a message is up to 2048).
 pub const TIP_LINE_MAX: usize = 100;
 
-/// Which sidebar marks stand still: those whose every Running session is the watched one
-/// (the same rule as the tabs; nothing spins for the pane being looked at).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SideStill {
-    /// The Running count's mark.
-    pub counts: bool,
-    /// The worktree rows whose mark is still.
-    pub rows: BTreeSet<PathBuf>,
-}
-
-/// Whether the Running sessions `running` are all the watched one (and there is one).
-fn only_watched(running: &[SessionId], watched: Option<SessionId>) -> bool {
-    watched.is_some_and(|w| !running.is_empty() && running.iter().all(|s| *s == w))
-}
-
-/// The sidebar's still marks for the session being watched ([`WorkspaceCore::focused_session_now`]).
-pub fn side_still(core: &WorkspaceCore) -> SideStill {
-    let watched = core.focused_session_now();
-    let running = |s: &SessionId| core.pane_statuses.get(s) == Some(&PaneStatus::Running);
-    let all: Vec<SessionId> = core
-        .pane_statuses
-        .keys()
-        .copied()
-        .filter(|s| running(s))
-        .collect();
-    let rows = core
-        .layout
-        .worktrees
-        .iter()
-        .filter(|(_, wt)| {
-            let ids: Vec<SessionId> = wt
-                .tabs()
-                .flat_map(|t| t.leaves())
-                .map(|(_, s)| s)
-                .filter(|s| running(s))
-                .collect();
-            only_watched(&ids, watched)
-        })
-        .map(|(p, _)| p.clone())
-        .collect();
-    SideStill {
-        counts: only_watched(&all, watched),
-        rows,
-    }
-}
-
-/// The tooltip of a worktree row with blocked `msgs`: one per line, each cut to
+/// The tooltip of blocked `msgs` (a tab row's, a capsule's): one per line, each cut to
 /// [`TIP_LINE_MAX`] characters.
 pub fn tooltip_text(msgs: &[String]) -> String {
     msgs.iter()

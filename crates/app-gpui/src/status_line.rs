@@ -1,6 +1,6 @@
 //! The tmux-style status line at the window's foot (egui's `status_line.rs`), over core's
 //! model (`models::status`): left, the `[22nd]` plate, the selected worktree and the tab list;
-//! right, one usage group per provider, the focused pane's facts, the RUN / WAIT / DONE counts,
+//! right, the focused pane's facts (no account: accounts and quota are in Settings only), the RUN / WAIT / DONE counts,
 //! notices, `pty N` and the clock. When the window is narrow, [`plan`] drops segments lowest
 //! priority first ([`keep_by_priority`] over [`GpuiMeasure`]); usage groups first give up their
 //! reset texts, then their weekly bar; the tab list goes before any of them.
@@ -183,11 +183,23 @@ pub struct StatusLine {
     now: Option<SystemTime>,
 }
 
+/// `model` without its accounts and quota items: they live in Settings › Accounts only
+/// (owner answer 4, Rex batch 1). egui's status line keeps them.
+pub fn without_accounts(model: &StatusModel) -> StatusModel {
+    let mut m = model.clone();
+    m.quota.clear();
+    m.show_quota = false;
+    m.focus.account = None;
+    m.focus.account_ref = None;
+    m
+}
+
 /// The status line for `model` in `theme`; chip menu clicks go to `on_action`. It spans the
-/// window's width unless [`StatusLine::width`] says otherwise.
+/// window's width unless [`StatusLine::width`] says otherwise. It never shows an account or
+/// quota item ([`without_accounts`]).
 pub fn status_line(model: &StatusModel, theme: &Theme, on_action: OnAction) -> StatusLine {
     StatusLine {
-        model: model.clone(),
+        model: without_accounts(model),
         theme: theme.clone(),
         on_action,
         on_diff: None,

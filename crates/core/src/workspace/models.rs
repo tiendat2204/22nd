@@ -21,7 +21,9 @@ use crate::accounts::session_accounts::Launched;
 use crate::commands::{hint, Command, Platform};
 use crate::jobs::REFRESH_INTERVAL;
 use crate::launcher;
-use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, TabRow, WorktreeRow};
+use crate::models::sidebar::{
+    RepoRow, SideList, SideSection, SideTab, SidebarModel, StatusCounts, TabRow, WorktreeRow,
+};
 use crate::models::status::{self, Focus, Notice, StatusModel};
 use crate::models::tabs::{self, TabInfo};
 use crate::notify::{NotifyGlue, PhaseFact, SessionFacts, StatusAction};
@@ -189,6 +191,96 @@ impl WorkspaceCore {
                     mark: tabs::capsule_mark(info.status, self.prefs.status_on_tabs),
                     selected: active == Some(pane),
                     label: info.title,
+                })
+            })
+            .collect()
+    }
+
+    /// The Rex-style sidebar's list (gpui, G3–G5): a header per worktree of every repo (in
+    /// the snapshot's order), then one per loose folder, each with a row per tab, its tab
+    /// groups flattened in reading order. The header is the branch, with the repo's name
+    /// only when there are several repos. A read model only: egui never calls it.
+    pub fn side_list(&self) -> SideList {
+        let selected = self.layout.selected.as_deref();
+        let several = self.snapshot.repos.len() > 1;
+        let mut sections: Vec<SideSection> = Vec::new();
+        for r in &self.snapshot.repos {
+            for w in &r.worktrees {
+                let path = &w.worktree.path;
+                sections.push(SideSection {
+                    path: path.clone(),
+                    label: w.worktree.branch.clone().unwrap_or_else(|| dir_name(path)),
+                    repo: several.then(|| r.repo.name.clone()),
+                    dirty: w.status.as_ref().is_some_and(|s| s.dirty_files > 0),
+                    repo_root: Some(r.repo.root.clone()),
+                    can_branch: r.repo.kind == RepoKind::Git,
+                    deletable: r.repo.kind == RepoKind::Git && !w.worktree.is_main,
+                    rows: self.side_tabs(path, selected == Some(path.as_path())),
+                });
+            }
+        }
+        for p in self.other_keys() {
+            let rows = self.side_tabs(&p, selected == Some(p.as_path()));
+            sections.push(SideSection {
+                label: tilde(&p, self.home.as_deref()),
+                path: p,
+                repo: None,
+                dirty: false,
+                repo_root: None,
+                can_branch: false,
+                deletable: false,
+                rows,
+            });
+        }
+        let git = |s: &&SideSection| s.can_branch;
+        let new_worktree = sections
+            .iter()
+            .filter(|s| Some(s.path.as_path()) == selected)
+            .find(git)
+            .or_else(|| sections.iter().find(git))
+            .and_then(|s| s.repo_root.clone());
+        SideList {
+            sections,
+            reveal_selected: self.reveal_selected,
+            new_worktree,
+        }
+    }
+
+    /// Worktree `wt`'s tabs as sidebar rows; with `selected` (the shown worktree) its focused
+    /// group's active tab is the selected row.
+    fn side_tabs(&self, wt: &Path, selected: bool) -> Vec<SideTab> {
+        let Some(w) = self.layout.worktrees.get(wt) else {
+            return Vec::new();
+        };
+        let active = w
+            .active_tab()
+            .filter(|_| selected)
+            .and_then(|t| t.leaves().first().map(|l| l.0));
+        w.tabs()
+            .filter_map(|tab| {
+                let leaves = tab.leaves();
+                let pane = leaves.first()?.0;
+                let info = self.tab_info(tab);
+                let focused = tab.focused_session();
+                let agent = focused
+                    .and_then(|s| self.infos.get(&s))
+                    .is_some_and(|i| i.status.agent.is_some());
+                // A plain program (no label, no program or agent title) reads `program cwd`.
+                let plain = self.tab_label(tab).is_none()
+                    && !agent
+                    && focused.is_some_and(|s| self.pane_title(s) == self.name_of(s));
+                let cwd = plain.then(|| {
+                    let dir = self.layout.pane_cwd.get(&tab.focused.0);
+                    tilde(dir.map_or(wt, |d| d.as_path()), self.home.as_deref())
+                });
+                Some(SideTab {
+                    pane,
+                    title: info.title.clone(),
+                    cwd,
+                    agent,
+                    panes: leaves.len(),
+                    mark: tabs::capsule_mark(info.status, self.prefs.status_on_tabs),
+                    selected: active == Some(pane),
                 })
             })
             .collect()

@@ -289,8 +289,8 @@ fn auto_off_skips_launch_check() {
     assert_eq!(source.urls().len(), 1, "{:?}", source.urls());
 }
 
-/// A newer release lights the ⚙ badge in the sidebar, and the finished check is kept in
-/// `settings.json`.
+/// A newer release lights the gear badge fact (the sidebar no longer draws a ⚙: owner answer
+/// 4), and the finished check is kept in `settings.json`.
 #[test]
 fn gear_badge_lights_for_update() {
     let mut h = Harness::new();
@@ -309,7 +309,7 @@ fn gear_badge_lights_for_update() {
     });
     h.settle();
     assert!(h.core(|c| c.sidebar_model().gear_badge));
-    assert!(h.has_element("side-gear-badge"), "the badge is drawn");
+    assert!(!h.has_element("side-gear-badge"), "no sidebar ⚙ to badge");
     h.wait_core("the check is saved", |c| {
         c.settings
             .lock()
@@ -331,7 +331,16 @@ fn popover_update_row_opens_general() {
         matches!(c.updates.state(), UpdateState::Available { .. })
     });
     h.settle();
-    h.click_on("side-gear");
+    let shell = h.shell();
+    h.update_entity(&shell, |s, window, cx| {
+        s.act(
+            twenty2nd_gpui::shell::Intent::Sidebar(
+                twenty2nd_core::models::sidebar::SidebarAction::OpenSettingsPopover,
+            ),
+            window,
+            cx,
+        )
+    });
     assert!(h.has_element("quota-update-details"), "the update row");
     h.click_on("quota-update-details");
     h.run_until_idle();

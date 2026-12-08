@@ -672,8 +672,8 @@ fn sidebar_menu_closes_when_the_sidebar_hides() {
     let mut h = Harness::new();
     h.open_rig();
     h.activate_window();
-    assert!(h.has_element("wt:main"), "the rig's worktree row");
-    let b = h.bounds_of("wt:main");
+    assert!(h.has_element("side-head:main"), "the rig's worktree header");
+    let b = h.bounds_of("side-head:main");
     let (x, y) = (
         f32::from(b.origin.x + b.size.width / 2.0),
         f32::from(b.origin.y + b.size.height / 2.0),
