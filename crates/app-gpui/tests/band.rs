@@ -83,7 +83,7 @@ fn dialog_blocks_shortcuts_and_typing() {
     let mut h = Harness::new();
     h.open_rig();
     let before = writes(&h);
-    h.command(Command::AddRepo);
+    h.command(Command::AddRepoByPath);
     assert!(h.core(|c| matches!(c.dialog, Some(Dialog::AddRepo { .. }))));
     h.command(Command::OpenLauncher);
     h.keys("cmd-t");
@@ -101,7 +101,7 @@ fn dialog_blocks_shortcuts_and_typing() {
 fn cmd_q_closes_even_with_dialog_open() {
     let mut h = Harness::new();
     h.open_rig();
-    h.command(Command::AddRepo);
+    h.command(Command::AddRepoByPath);
     assert!(h.core(|c| c.dialog.is_some()));
     h.keys("cmd-q");
     assert!(h.quit_requested());
@@ -291,7 +291,7 @@ fn a_group_with_an_agent_asks_before_its_tab_closes() {
 fn add_repo_band_accepts_tilde_path() {
     let mut h = Harness::new();
     h.open_rig();
-    h.command(Command::AddRepo);
+    h.command(Command::AddRepoByPath);
     h.type_text("~/proj");
     h.keys("enter");
     let home = h.core(|c| c.home.clone()).expect("a home directory");
@@ -362,7 +362,7 @@ fn esc_closing_a_band_gives_the_terminal_back() {
     let shell = h.shell();
     let before = h.read_entity(&shell, |s| s.keyboard_session());
     assert!(before.is_some());
-    h.command(Command::AddRepo);
+    h.command(Command::AddRepoByPath);
     assert_eq!(h.read_entity(&shell, |s| s.keyboard_session()), None);
     h.keys("escape");
     assert!(h.core(|c| c.dialog.is_none()));
@@ -419,7 +419,7 @@ fn a_band_over_changes_gives_the_keyboard_back_to_changes() {
     let mut h = Harness::new();
     h.open_rig();
     h.command(Command::ToggleChanges);
-    h.command(Command::AddRepo);
+    h.command(Command::AddRepoByPath);
     assert!(h.core(|c| c.dialog.is_some() && c.changes.is_some()));
     h.keys("escape");
     assert!(h.core(|c| c.dialog.is_none() && c.changes.is_some()));

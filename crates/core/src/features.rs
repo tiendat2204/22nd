@@ -49,6 +49,10 @@ pub struct Features {
     /// Autobalance Splits (G8): with `Settings::autobalance_splits` on, a split or a pane
     /// close evens the tab's panes; a divider drag marks its split so that is kept.
     pub autobalance_splits: bool,
+    /// Add repo asks the frontend for folders (`Effects::pick_folders`: macOS's folder
+    /// picker) instead of opening the path band; the palette's Add repo by path… opens the
+    /// band. Picked folders go through [`crate::workspace::WorkspaceCore::add_picked_repos`].
+    pub folder_picker: bool,
 }
 
 impl Features {
@@ -72,6 +76,7 @@ impl Features {
         text_edit_keys: false,
         standard_chords: false,
         autobalance_splits: false,
+        folder_picker: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -94,6 +99,7 @@ impl Features {
         text_edit_keys: true,
         standard_chords: true,
         autobalance_splits: true,
+        folder_picker: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -122,6 +128,8 @@ impl Features {
             | Command::SelectAllInPane => self.standard_chords,
             // Palette-only (G6): the prompt is the full palette's.
             Command::RenameTab | Command::RenamePane => self.full_palette,
+            // Palette-only: the path band, once Add repo opens the folder picker.
+            Command::AddRepoByPath => self.folder_picker,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -149,7 +157,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..18)
+        let singles: Vec<Features> = (0..19)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -171,6 +179,7 @@ mod tests {
                     &mut f.text_edit_keys,
                     &mut f.standard_chords,
                     &mut f.autobalance_splits,
+                    &mut f.folder_picker,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

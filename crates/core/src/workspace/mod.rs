@@ -1,6 +1,7 @@
 //! Workspace state without a UI framework: the pane split tree, tab groups per worktree,
 //! `layout.json`, the dialog state machines and per-pane agent status.
 
+pub mod add_repos;
 pub mod closing;
 pub mod commands;
 pub mod core;

@@ -8,6 +8,8 @@ pub mod band;
 pub mod color;
 pub mod diff_view;
 pub mod find_bar;
+// Add repo's folder picker (and its test fake).
+pub mod folder_picker;
 pub mod fonts;
 pub mod gate_view;
 pub mod ime_probe;

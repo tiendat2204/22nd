@@ -87,6 +87,7 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::SelectAllInPane, "select_all_in_pane"),
     (Command::RenameTab, "rename_tab"),
     (Command::RenamePane, "rename_pane"),
+    (Command::AddRepoByPath, "add_repo_by_path"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -597,6 +598,7 @@ mod tests {
             "select_all_in_pane",
             "rename_tab",
             "rename_pane",
+            "add_repo_by_path",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);

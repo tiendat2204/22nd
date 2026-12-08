@@ -416,12 +416,32 @@ impl BandFields {
     }
 }
 
+/// What a new band's fields start with: Add repo's path (a folder the picker could not add
+/// comes back here with its error) and the home directory its placeholder shows.
+#[derive(Debug, Clone, Default)]
+pub struct Seed {
+    pub path: String,
+    pub home: Option<std::path::PathBuf>,
+}
+
+/// Add repo's placeholder: a path under the real home directory (`~` is shorthand for it).
+pub fn path_placeholder(home: Option<&std::path::Path>) -> String {
+    match home {
+        Some(h) => format!(
+            "{}/code/project",
+            h.display().to_string().trim_end_matches('/')
+        ),
+        None => "~/code/project".to_owned(),
+    }
+}
+
 /// Make the fields for the dialog showing (`ident`: [`identity`]), once per dialog, and give it the keyboard:
 /// the first field, Cancel on a destructive delete, the band itself on a close. `None`: the
 /// fields go (the keyboard goes back to the panes through the shell's focus sync).
 pub fn sync(
     fields: &mut BandFields,
     ident: Option<(Kind, String)>,
+    seed: Seed,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
@@ -449,7 +469,10 @@ pub fn sync(
     };
     let first = match kind {
         Kind::AddRepo => {
-            let (f, s) = make(Field::Path, "~/code/project", cx);
+            let (f, s) = make(Field::Path, &path_placeholder(seed.home.as_deref()), cx);
+            if !seed.path.is_empty() {
+                f.update(cx, |f, cx| f.set_text(&seed.path, cx));
+            }
             fields.subs.push(s);
             fields.path = Some(f.clone());
             Some(f)

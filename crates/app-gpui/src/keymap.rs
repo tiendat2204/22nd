@@ -104,6 +104,8 @@ actions!(
         // Palette-only (G6): Rename Tab, Rename Pane (the palette's prompt).
         RenameTab,
         RenamePane,
+        // Palette-only: Add repo by path… (the path band; Add repo opens the folder picker).
+        AddRepoByPath,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -205,6 +207,7 @@ command_table! {
     SelectAllInPane => Command::SelectAllInPane,
     RenameTab => Command::RenameTab,
     RenamePane => Command::RenamePane,
+    AddRepoByPath => Command::AddRepoByPath,
 }
 
 /// The view key `a` stands for, if any.

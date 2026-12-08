@@ -90,6 +90,9 @@ pub struct Effects {
     pub quick: Option<QuickToggle>,
     /// G5: enter or leave full screen with the main window.
     pub toggle_fullscreen: bool,
+    /// Add repo with `Features::folder_picker`: ask for folders (macOS's folder picker) and
+    /// hand the chosen ones to [`WorkspaceCore::add_picked_repos`].
+    pub pick_folders: bool,
 }
 
 impl Effects {
@@ -116,6 +119,7 @@ impl Effects {
             self.quick = other.quick;
         }
         self.toggle_fullscreen |= other.toggle_fullscreen;
+        self.pick_folders |= other.pick_folders;
     }
 }
 
@@ -157,6 +161,7 @@ impl WorkspaceCore {
                 | Command::NextWorktree
                 | Command::PrevWorktree
                 | Command::AddRepo
+                | Command::AddRepoByPath
                 | Command::NewWorktree
                 | Command::OpenLauncher
                 | Command::OpenSettings
@@ -224,7 +229,8 @@ impl WorkspaceCore {
             Command::FocusPrevGroup => self.step_group(-1),
             Command::NextWorktree => self.step_worktree(1),
             Command::PrevWorktree => self.step_worktree(-1),
-            Command::AddRepo => self.open_add_repo(),
+            Command::AddRepo => fx.pick_folders = self.add_repo_asked(),
+            Command::AddRepoByPath => self.open_add_repo(),
             Command::ToggleChanges if self.changes.is_some() => self.close_changes(),
             Command::ToggleChanges => self.open_changes(),
             Command::OpenSettings => fx.open_settings = Some(None),
@@ -680,7 +686,7 @@ impl WorkspaceCore {
                 let ws = Arc::clone(&self.ws);
                 self.removing = Some(self.jobs.spawn(move || ws.remove_repo(&root)));
             }
-            SidebarAction::AddRepo => self.open_add_repo(),
+            SidebarAction::AddRepo => fx.pick_folders = self.add_repo_asked(),
             SidebarAction::Refresh => {
                 if self.refreshing.is_none() {
                     self.start_refresh();

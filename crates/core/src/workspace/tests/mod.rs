@@ -2,6 +2,7 @@
 
 mod accounts;
 mod activity;
+mod add_repos;
 mod commands;
 mod dialogs;
 mod epoch;
