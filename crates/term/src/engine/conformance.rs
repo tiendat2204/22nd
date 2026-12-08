@@ -501,6 +501,39 @@ macro_rules! engine_conformance {
                 );
             }
 
+            /// A resize while the alternate screen is up (vim open, window resized) moves
+            /// the hidden primary screen's history; leaving counts that change, so an
+            /// absolute row (`rows_scrolled` plus the live line) keeps its text, the cursor
+            /// its absolute row, and the epoch does not move (prompt marks stay).
+            #[test]
+            $(#[$hist])*
+            fn resize_on_the_alt_screen_is_counted_on_leaving() {
+                fn abs_of(e: &dyn TermEngine, want: &str) -> Option<i64> {
+                    let rows = i32::from(e.size().rows);
+                    (-(e.history_size() as i32)..rows)
+                        .find(|&l| row_text(e, l) == want)
+                        .map(|l| e.rows_scrolled() as i64 + i64::from(l))
+                }
+                for (cols, rows) in [(20, 3), (20, 10), (20, 1), (20, 40), (12, 6), (40, 9)] {
+                    let mut e = make(20, 6);
+                    e.write(&lines(0..30));
+                    let line = abs_of(&*e, "line 10").expect("line 10");
+                    let cursor = e.rows_scrolled() as i64 + i64::from(e.cursor_line());
+                    let epoch = e.scroll_epoch();
+                    e.write(b"\x1b[?1049hvim");
+                    e.resize(Size { cols, rows });
+                    e.write(b"\x1b[?1049l");
+                    let how = format!("{cols}x{rows}");
+                    assert_eq!(abs_of(&*e, "line 10"), Some(line), "{how}");
+                    assert_eq!(
+                        e.rows_scrolled() as i64 + i64::from(e.cursor_line()),
+                        cursor,
+                        "{how}"
+                    );
+                    assert_eq!(e.scroll_epoch(), epoch, "{how}");
+                }
+            }
+
             /// Review Focus 3: with no scrollback at all, rows scrolled off the top are
             /// still counted.
             #[test]

@@ -373,8 +373,9 @@ impl TermEngine for GhosttyEngine {
         // with an error code and changes nothing.
         unsafe { ffi::ghostty_terminal_resize(self.t, size.cols, size.rows, CELL_PX, CELL_PX) };
         if moved && alt {
-            // The hidden primary screen reflowed out of sight: its rows cannot be counted.
-            self.lose_count();
+            // The hidden primary screen reflowed out of sight: counted on leaving
+            // (`history.rs`).
+            history::resized_in_alt(self);
         } else if moved {
             // Rows pushed into history or pulled back out of it are counted.
             history::count_resize(self, line);
@@ -440,8 +441,9 @@ impl TermEngine for GhosttyEngine {
     }
 
     /// Bumped by a full reset (RIS) and a scrollback clear (`CSI 3 J`), which drop history,
-    /// by a resize on the alternate screen (the hidden primary screen reflows out of sight),
-    /// and when both of the count's pins were trimmed away within one piece (`history.rs`).
+    /// on leaving the alternate screen after a resize there that cannot be measured (history
+    /// trimmed meanwhile, or the entry not seen), and when both of the count's pins were
+    /// trimmed away within one piece (`history.rs`).
     fn scroll_epoch(&self) -> u64 {
         self.effects().epoch.get()
     }

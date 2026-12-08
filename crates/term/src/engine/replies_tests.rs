@@ -546,11 +546,10 @@ fn query_replies_match_alacritty() {
     }
 
     // DECRQSS for SGR (`DCS $ q m ST`): alacritty answers no DCS request (vte
-    // ansi.rs:1311-1326). The 1.0.2 headers do not say what Ghostty answers (xterm's form
-    // would be `DCS 1 $ r 0 m ST`). CAPTURE ON THE MAC: this fails with Ghostty's actual
-    // bytes; pin them in DECRQSS_ON_GHOSTTY (or filter them, if they must match alacritty)
-    // and update the GE10 report. Last in the test, so every row above has run first.
-    const DECRQSS_ON_GHOSTTY: Option<&[u8]> = None;
+    // ansi.rs:1311-1326). Ghostty answers in xterm's form, `DCS 1 $ r 0 m ST` (captured on
+    // the Mac, 2026-12-08). A known difference, left as is. Last in the test, so every row
+    // above has run first.
+    const DECRQSS_ON_GHOSTTY: Option<&[u8]> = Some(b"\x1bP1$r0m\x1b\\");
     let (a, g) = both(b"\x1bP$qm\x1b\\");
     assert_eq!(show(&a), "", "DECRQSS on alacritty");
     match DECRQSS_ON_GHOSTTY {

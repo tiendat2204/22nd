@@ -11,8 +11,8 @@
 //! complete terminal. So when the whole state is over budget, the snapshot is restored into a
 //! scratch terminal and its `SCROLLBACK_MAX_LINES` lowered, which "immediately removes
 //! eligible complete historical pages" (`terminal.h`), oldest first, until the encoding fits.
-//! The live terminal is never trimmed. History goes in whole pages, so the result can keep a
-//! little more than the limit asked for.
+//! The live terminal is never trimmed. History goes in whole pages, so the result can keep
+//! somewhat more or less than the limit asked for (5000 lines kept 4793 on the Mac).
 //!
 //! **Import.** The grid size in the payload is checked against `MAX_COLS`/`MAX_CELLS` before
 //! the decoder allocates anything, and against the restored terminal after. The terminal gets
@@ -680,6 +680,25 @@ mod tests {
         assert_eq!(text(&g.snapshot(), 0), text(&a.snapshot(), 0));
     }
 
+    /// A terminal restored onto the alternate screen never saw the entry: a resize before
+    /// leaving cannot be measured (the epoch moves on leaving); no resize loses nothing.
+    #[test]
+    fn restored_on_alt_resize_loses_the_count_on_leaving() {
+        let mut e = make(20, 10);
+        e.write(&lines(0..30));
+        e.write(b"\x1b[?1049hvim");
+        let (inner, _) = e.export_within(None, None).expect("export");
+        let (mut g, _) = import(&inner, test_sink()).expect("import");
+        assert!(g.alt_screen());
+        g.write(b"\x1b[?1049l");
+        assert_eq!(g.scroll_epoch(), 0, "no resize");
+        let (mut g, _) = import(&inner, test_sink()).expect("import");
+        g.resize(Size { cols: 20, rows: 4 });
+        assert_eq!(g.scroll_epoch(), 0, "known only on leaving");
+        g.write(b"\x1b[?1049l");
+        assert_eq!(g.scroll_epoch(), 1);
+    }
+
     /// `n` lines `{i:05}` + 240 letters, each in its own RGB colour, on a 250-column engine.
     fn coloured_lines(e: &mut GhosttyEngine, n: u32) {
         for i in 0..n {
@@ -725,7 +744,10 @@ mod tests {
         let mut e = make(80, 24);
         e.write(&lines(0..(crate::scrollback_lines() + 1000)));
         let history = e.history_size();
-        assert!(history >= crate::scrollback_lines(), "history {history}");
+        assert!(
+            history >= crate::scrollback_lines() * 4 / 5,
+            "history {history}"
+        );
         e.write(b"\x1b[?1049h\x1b[HALT");
         let (state, trimmed) =
             envelope::export_within(&mut e, None, Some(envelope::MAX_STATE_BYTES)).expect("export");

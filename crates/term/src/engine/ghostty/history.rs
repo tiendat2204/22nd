@@ -32,6 +32,15 @@
 //! A resize on the primary screen keeps the cursor's absolute row: the count moves by the
 //! cursor's row change, as alacritty's does.
 //!
+//! **Resizes on the alternate screen** also resize (and reflow) the hidden primary screen,
+//! whose rows no pin follows from there. So entering the alternate screen records the primary
+//! history size and pins its oldest row (`Count::alt`); leaving after a resize adds the change
+//! of the history size, as alacritty's count does (P3). It is exact unless history was trimmed
+//! meanwhile, which the oldest row's pin tells exactly (pages go oldest first): then, or with no
+//! scrollback, or when the entry was not seen (a terminal restored onto the alternate screen),
+//! the change is still added as a best effort and the scroll epoch
+//! moves.
+//!
 //! **Synchronized updates.** The library parses held output at once, but the session shows the
 //! screen from before the hold until it ends (GE4 holds the wakeup, GE5 the snapshot). Writes
 //! are cut right before the final byte of each `CSI ? 2026 h` (`SyncStart`, which follows the
@@ -64,6 +73,20 @@ pub(super) struct Count {
     /// [`shown_rows_scrolled`] while a synchronized-update hold is active: the count at its
     /// start.
     held: u64,
+    /// The stay on the alternate screen in progress (module docs).
+    alt: AltStay,
+    /// Pinned to the primary screen's oldest row right before a possible switch to the
+    /// alternate screen; still there on leaving unless history was trimmed.
+    oldest: ffi::GhosttyTrackedGridRef,
+}
+
+/// What a resize while the alternate screen is up needs to be counted on leaving it.
+#[derive(Default)]
+struct AltStay {
+    /// The primary history size on entry, when the entry was seen with [`Count::oldest`] set.
+    entry: Option<usize>,
+    /// The terminal was resized since.
+    resized: bool,
 }
 
 impl Default for Count {
@@ -74,6 +97,8 @@ impl Default for Count {
             bottom: ptr::null_mut(),
             trimmed_to: None,
             held: 0,
+            alt: AltStay::default(),
+            oldest: ptr::null_mut(),
         }
     }
 }
@@ -86,6 +111,7 @@ impl Drop for Count {
         unsafe {
             ffi::ghostty_tracked_grid_ref_free(self.top);
             ffi::ghostty_tracked_grid_ref_free(self.bottom);
+            ffi::ghostty_tracked_grid_ref_free(self.oldest);
         }
     }
 }
@@ -187,14 +213,26 @@ fn count_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
     if e.alt_screen() {
         // Rows scrolled on the alternate screen are not counted.
         vt_write(e, piece);
+        if !e.alt_screen() {
+            left_alt(e);
+        }
         return;
     }
     let rows = e.size().rows;
     let pinned = pin(e, false, 0) & pin(e, true, rows.saturating_sub(1));
+    // A switch is a piece of its own (`AltSwitchSplit`) or ends one (cut across writes or
+    // pieces), with its final byte.
+    let oldest = piece.last() == Some(&b'h') && pin_oldest(e);
     let before = history_size(e);
     let epoch = e.scroll_epoch();
     vt_write(e, piece);
     let primary = !e.alt_screen();
+    if !primary {
+        e.count.alt = AltStay {
+            entry: oldest.then_some(before),
+            resized: false,
+        };
+    }
     let after = if primary { history_size(e) } else { 0 };
     let measured = if pinned {
         measure(e, rows, primary, after)
@@ -286,6 +324,64 @@ fn pin(e: &mut GhosttyEngine, bottom: bool, y: u16) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Pin [`Count::oldest`] to the primary screen's oldest row (the active screen's: call on the
+/// primary one); false when the library refuses.
+fn pin_oldest(e: &mut GhosttyEngine) -> bool {
+    let t = e.raw();
+    let at = point(ffi::GHOSTTY_POINT_TAG_SCREEN, 0, 0);
+    let slot = &mut e.count.oldest;
+    if !slot.is_null() {
+        // SAFETY: `*slot` is a tracked ref this terminal created; `t` is live.
+        if unsafe { ffi::ghostty_tracked_grid_ref_set(*slot, t, at) } == ffi::GHOSTTY_SUCCESS {
+            return true;
+        }
+        // SAFETY: freed once; the slot is cleared right after.
+        unsafe { ffi::ghostty_tracked_grid_ref_free(*slot) };
+        *slot = ptr::null_mut();
+    }
+    let mut r: ffi::GhosttyTrackedGridRef = ptr::null_mut();
+    // SAFETY: `t` is live and `r` a valid out pointer; the ref is freed by `Count`'s drop.
+    let ok = unsafe { ffi::ghostty_terminal_grid_ref_track(t, at, &mut r) } == ffi::GHOSTTY_SUCCESS;
+    if ok && !r.is_null() {
+        *slot = r;
+        true
+    } else {
+        false
+    }
+}
+
+/// A resize while the alternate screen is up (`GhosttyEngine::resize`): counted on leaving.
+pub(super) fn resized_in_alt(e: &mut GhosttyEngine) {
+    e.count.alt.resized = true;
+}
+
+/// Back on the primary screen: rows the resizes on the alternate screen pushed into its
+/// history (or pulled out of it) are the history size's change, unless that cannot be measured
+/// (module docs).
+fn left_alt(e: &mut GhosttyEngine) {
+    let stay = std::mem::take(&mut e.count.alt);
+    if !stay.resized {
+        return;
+    }
+    let now = history_size(e);
+    // The oldest row is gone only when a page was trimmed (or history erased).
+    let kept = !e.count.oldest.is_null()
+        // SAFETY: a live tracked ref (NULL-checked).
+        && unsafe { ffi::ghostty_tracked_grid_ref_has_value(e.count.oldest) };
+    if let Some(entry) = stay.entry {
+        let moved = now as i64 - entry as i64;
+        e.count.rows = if moved >= 0 {
+            e.count.rows.wrapping_add(moved as u64)
+        } else {
+            e.count.rows.saturating_sub(moved.unsigned_abs())
+        };
+    }
+    if stay.entry.is_none() || !kept || crate::scrollback_lines() == 0 {
+        e.count.trimmed_to = None;
+        e.lose_count();
     }
 }
 

@@ -112,7 +112,7 @@ fn corpus() -> Vec<Case> {
                 (
                     "attributes",
                     b("\x1b[1mbold\x1b[0m \x1b[3mital\x1b[0m \x1b[4mul\x1b[0m \x1b[4:3mcurl\x1b[0m \
-                       \x1b[21mdbl\x1b[0m \x1b[7minv\x1b[0m \x1b[2mdim\x1b[0m \x1b[8mhid\x1b[0m \
+                       \x1b[4:2mdbl\x1b[0m \x1b[7minv\x1b[0m \x1b[2mdim\x1b[0m \x1b[8mhid\x1b[0m \
                        \x1b[9mstrike\x1b[0m\r\n"),
                 ),
                 (
