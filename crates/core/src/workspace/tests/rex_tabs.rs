@@ -503,3 +503,31 @@ fn without_rex_tabs_navigating_back_then_closing_stays() {
     assert_eq!(selected(&r), Path::new(APP_X));
     assert!(!r.core.layout.worktrees.contains_key(Path::new(APP_X)));
 }
+
+/// Codex: the close fallback does not branch the history. A → B → C, Back twice to A, Forward
+/// to B, close B: focus lands on A (viewed right before B) and Forward still reaches C.
+#[test]
+fn closing_after_back_and_forward_keeps_the_forward_history() {
+    let mut r = three_worktrees(rex());
+    let a = focused(&r);
+    r.select(APP_X);
+    r.tick();
+    r.select(APP_Y);
+    r.tick();
+    let c = focused(&r);
+    r.core.navigate(-1);
+    r.tick();
+    r.core.navigate(-1);
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP));
+    r.core.navigate(1);
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_X));
+    close_pane(&mut r);
+    assert_eq!(selected(&r), Path::new(APP));
+    assert_eq!(focused(&r), a);
+    r.core.navigate(1);
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_Y), "Forward still reaches C");
+    assert_eq!(focused(&r), c);
+}

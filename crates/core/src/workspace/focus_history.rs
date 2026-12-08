@@ -70,6 +70,19 @@ impl FocusHistory {
         self.cursor = self.spots.len() - 1;
     }
 
+    /// Move the cursor to the newest entry equal to `s`, keeping the rest (forward included);
+    /// false when `s` is not in the history. A fallback landing (Rex tabs' close) uses it so it
+    /// does not branch the history the way a fresh `visit` would.
+    pub fn seek(&mut self, s: &FocusSpot) -> bool {
+        match self.spots.iter().rposition(|x| x == s) {
+            Some(i) => {
+                self.cursor = i;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Step to the nearest older live spot; `None` (cursor unchanged) when there is none.
     pub fn back(&mut self, alive: &dyn Fn(&FocusSpot) -> bool) -> Option<FocusSpot> {
         let i = (0..self.cursor.min(self.spots.len()))

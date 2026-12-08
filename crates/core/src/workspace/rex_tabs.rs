@@ -158,6 +158,9 @@ impl WorkspaceCore {
         });
         match target {
             Some(spot) => {
+                // A spot already in the history: move the cursor there first, so landing is a
+                // repeat (no new branch) and the live forward entries stay reachable.
+                self.focus_track.history.seek(&spot);
                 self.land_on(&spot);
                 self.reveal_selected = true;
                 true
