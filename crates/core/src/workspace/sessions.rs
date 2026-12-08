@@ -194,6 +194,13 @@ impl WorkspaceCore {
     /// Make `path` the selected worktree: detach the old one's sessions, attach the new one's,
     /// and open a shell if it has no tabs.
     pub fn select(&mut self, path: &Path) {
+        self.select_with(path, true);
+    }
+
+    /// Select `path`; with `open_shell` a worktree without tabs gets a fresh one (as
+    /// [`select`](Self::select)), without it the worktree shows its empty state (the Rex
+    /// sidebar's header click, G18).
+    pub(crate) fn select_with(&mut self, path: &Path, open_shell: bool) {
         if self.layout.selected.as_deref() == Some(path) {
             return;
         }
@@ -214,7 +221,7 @@ impl WorkspaceCore {
             .worktrees
             .get(path)
             .is_some_and(|w| !w.is_empty());
-        if !has_tabs && self.snapshot.find(path).is_some() {
+        if open_shell && !has_tabs && self.snapshot.find(path).is_some() {
             self.new_tab();
         }
     }

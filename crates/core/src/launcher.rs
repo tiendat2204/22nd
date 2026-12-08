@@ -77,6 +77,8 @@ pub enum Confirm {
     },
     /// Label pane `pane`.
     RenamePane { worktree: PathBuf, pane: PaneId },
+    /// Set worktree `worktree`'s header label (gpui Rex sidebar; empty restores the branch).
+    RenameWorktree { worktree: PathBuf },
 }
 
 /// The launcher as a one-line text prompt (G6, Rex's `rex.ui.input`): the search field becomes

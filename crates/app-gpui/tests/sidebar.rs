@@ -116,6 +116,7 @@ fn section(label: &str, rows: Vec<SideTab>) -> SideSection {
         repo_root: Some("/r/22nd".into()),
         can_branch: true,
         deletable: label != "main",
+        collapsed: false,
         rows,
     }
 }
@@ -255,7 +256,7 @@ fn layout_follows_side_layout() {
 }
 
 /// A row click selects the worktree and the tab (the shell focuses its pane); the label is
-/// the hit area too. A header click does nothing.
+/// the hit area too. A header click selects its worktree (Codex #2, Task M).
 #[test]
 fn row_click_selects_worktree_and_tab() {
     let mut h = Harness::new();
@@ -277,7 +278,11 @@ fn row_click_selects_worktree_and_tab() {
         }]
     );
     h.click_on("side-head:feat");
-    assert_eq!(take(&log), vec![], "a header selects nothing");
+    assert_eq!(
+        take(&log),
+        vec![SidebarAction::SelectWorktree("/r/feat".into())],
+        "a header selects its worktree"
+    );
 }
 
 /// `· repo` after the branch only when the list names it (several repos).
