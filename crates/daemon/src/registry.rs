@@ -1622,7 +1622,10 @@ mod tests {
     }
 
     /// Review finding I2: a client that never reads must not make its event queue grow with
-    /// output; at most one `Dirty` and one `Info` per session wait for it.
+    /// output; at most one event of each coalesced kind (`Dirty`, `Info`, `Report`, `Ports`)
+    /// per session waits for it. (The bound was one `Dirty` and one `Info` before reports and
+    /// ports existed; a session's exit now also queues one `Report`: its resume slot goes from
+    /// unknown to "no conversation", F1.)
     #[test]
     fn stalled_client_memory_is_bounded() {
         let registry = Registry::new(1, null_probe_factory());
@@ -1642,8 +1645,19 @@ mod tests {
         }
         registry.tick();
         let queued: Vec<RegistryEvent> = rx.try_iter().collect();
+        let mut seen = std::collections::HashSet::new();
+        for e in &queued {
+            let key = match e {
+                RegistryEvent::Dirty(id) => ("dirty", *id),
+                RegistryEvent::Info(info) => ("info", info.id),
+                RegistryEvent::Report(id) => ("report", *id),
+                RegistryEvent::Ports(id) => ("ports", *id),
+                other => panic!("unexpected event for a stalled client: {other:?}"),
+            };
+            assert!(seen.insert(key), "{key:?} queued twice: {queued:?}");
+        }
         assert!(
-            queued.len() <= 2 * 2,
+            queued.len() <= 2 * 4,
             "{} events queued for a stalled client",
             queued.len()
         );
