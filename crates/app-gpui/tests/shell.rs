@@ -480,7 +480,7 @@ fn esc_closes_an_unseen_launcher_or_dialog() {
     assert!(h.core(|c| c.launcher.is_some()));
     h.keys("escape");
     assert!(h.core(|c| c.launcher.is_none()), "Esc closed the launcher");
-    h.command(Command::AddRepo);
+    h.command(Command::AddRepoByPath);
     assert!(h.core(|c| c.dialog.is_some()));
     h.keys("escape");
     assert!(h.core(|c| c.dialog.is_none()), "Esc cancelled the dialog");

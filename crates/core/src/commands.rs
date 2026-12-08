@@ -96,6 +96,9 @@ pub enum Command {
     RenameTab,
     /// Name the focused pane (G6, Rex's Rename Pane), as [`Command::RenameTab`]. Palette only.
     RenamePane,
+    /// Add a repo by typing its path (the band with Tab completion). Palette only: with
+    /// `Features::folder_picker`, Add repo opens the folder picker instead.
+    AddRepoByPath,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -163,6 +166,7 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::SelectAllInPane,
     Command::RenameTab,
     Command::RenamePane,
+    Command::AddRepoByPath,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -214,6 +218,7 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::SelectAllInPane, "Select all in pane"),
     (Command::RenameTab, "Rename tab"),
     (Command::RenamePane, "Rename pane"),
+    (Command::AddRepoByPath, "Add repo by path…"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -271,7 +276,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::ToggleQuickTerminal
             | Command::SelectAllInPane
             | Command::RenameTab
-            | Command::RenamePane => "",
+            | Command::RenamePane
+            | Command::AddRepoByPath => "",
         },
         Platform::Windows => match c {
             Command::NewTab | Command::SelectTab(_) => "",
@@ -323,7 +329,8 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::ToggleFullScreen
             | Command::SelectAllInPane
             | Command::RenameTab
-            | Command::RenamePane => "",
+            | Command::RenamePane
+            | Command::AddRepoByPath => "",
         },
     }
 }
@@ -586,7 +593,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::ToggleQuickTerminal
             | Command::SelectAllInPane
             | Command::RenameTab
-            | Command::RenamePane => return None,
+            | Command::RenamePane
+            | Command::AddRepoByPath => return None,
         },
         Platform::Windows => match c {
             Command::NewTab => return None,
@@ -639,7 +647,8 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::ToggleFullScreen
             | Command::SelectAllInPane
             | Command::RenameTab
-            | Command::RenamePane => return None,
+            | Command::RenamePane
+            | Command::AddRepoByPath => return None,
         },
     })
 }
@@ -1466,7 +1475,7 @@ mod gpui_only_tests {
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
     /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 11] = [
+    const PALETTE_ONLY: [Command; 12] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
@@ -1478,6 +1487,7 @@ mod gpui_only_tests {
         Command::SelectAllInPane,
         Command::RenameTab,
         Command::RenamePane,
+        Command::AddRepoByPath,
     ];
 
     #[test]

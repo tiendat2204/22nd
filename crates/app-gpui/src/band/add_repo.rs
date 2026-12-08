@@ -1,6 +1,9 @@
-//! The Add repo band (⌘O): a path to a git repository or folder; `~` is the home directory
-//! (core expands it when it submits). Enter or the button on a non-empty path asks for
-//! [`DialogOutcome::Submit`].
+//! The Add repo by path… band (the palette; ⌘O opens the folder picker): a path to a git
+//! repository or folder; `~` is the home directory (core expands it when it submits), and the
+//! placeholder spells the home out. Tab completes the path against the folders on disk
+//! (`dialogs::complete_dir`). Enter or the button on a non-empty path asks for
+//! [`DialogOutcome::Submit`]. A folder the picker could not add opens this band with its
+//! path and error.
 
 use twenty2nd_core::models::controls::Action;
 use twenty2nd_core::workspace::dialogs_flow::{Dialog, DialogOutcome};
@@ -32,7 +35,7 @@ pub fn body(d: &Dialog, theme: &Theme) -> Body {
         )],
         lines: error.iter().map(|e| Line::warn(e.clone(), theme)).collect(),
         foot: Foot {
-            hint: "esc cancels · enter adds",
+            hint: "tab completes · esc cancels · enter adds",
             action: Action::AddRepo,
             label: None,
             key: Some("↵"),

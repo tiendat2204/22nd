@@ -139,6 +139,9 @@ pub struct WorkspaceCore {
     pub link_to_open: Option<String>,
     /// Unregistering a repo, then refreshing.
     pub removing: Option<JobHandle<WsResult<()>>>,
+    /// Folders from the folder picker or a drop (`Features::folder_picker`), each being
+    /// added on the job thread ([`Self::add_picked_repos`]).
+    pub picked_adds: Vec<(PathBuf, JobHandle<WsResult<twenty2nd_client::Repo>>)>,
     /// Per-session Done latches for the status marks; updated every frame.
     pub pane_tracker: StatusTracker,
     /// Each session's status mark as of this frame.
@@ -308,6 +311,7 @@ impl WorkspaceCore {
             pending_select: None,
             link_to_open: None,
             removing: None,
+            picked_adds: Vec::new(),
             pane_tracker: StatusTracker::default(),
             pane_statuses: HashMap::new(),
             run_since: HashMap::new(),
@@ -899,6 +903,9 @@ impl WorkspaceCore {
         }
         if self.features.undo_close {
             tick.wait(self.expire_undo(now));
+        }
+        if self.features.folder_picker {
+            self.poll_picked_repos();
         }
         self.save_finished_update_check();
         tick.wait(self.maybe_save_settings(now));

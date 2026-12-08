@@ -115,6 +115,8 @@ pub struct ShellServices {
     pub notify: Rc<dyn Fn(&Path) -> NotifyGlue>,
     /// F5: the Quick Terminal's global hotkey.
     pub hotkeys: Rc<dyn crate::quick::Hotkeys>,
+    /// Add repo's folder picker (macOS's open panel; tests answer it).
+    pub folders: Rc<dyn crate::folder_picker::FolderPicker>,
 }
 
 impl Global for ShellServices {}
@@ -128,6 +130,7 @@ impl ShellServices {
             // G3: UNUserNotificationCenter inside a bundle, `osascript` outside one.
             notify: Rc::new(crate::notify_mac::start_glue),
             hotkeys: crate::quick::production_hotkeys(),
+            folders: Rc::new(crate::folder_picker::SystemFolderPicker),
         }
     }
 
@@ -138,9 +141,14 @@ impl ShellServices {
             updates: Arc::new(update_check::NoSource),
             notify: Rc::new(|_| NotifyGlue::inert()),
             hotkeys: Rc::new(crate::quick::FakeHotkeys::default()),
+            // Every pick is cancelled unless a test queues an answer.
+            folders: Rc::new(crate::folder_picker::FakeFolderPicker::default()),
         }
     }
 }
+
+/// The Warning when files (not folders) are dropped on the sidebar.
+pub const DROP_FILES_NOTICE: &str = "Only folders can be added as repos: files were left out.";
 
 /// What the user did, routed to [`Shell::act`].
 #[derive(Debug, Clone)]
@@ -336,6 +344,10 @@ pub struct Shell {
     activity_scrolled: Option<usize>,
     /// F5: the Quick Terminal's window and hotkey.
     pub(crate) quick: quick::Quick,
+    /// Add repo's folder picker, and whether it is showing (a second ask while it shows does
+    /// nothing).
+    folders: Rc<dyn crate::folder_picker::FolderPicker>,
+    picking: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -580,6 +592,8 @@ impl Shell {
             activity_scroll: gpui::ScrollHandle::new(),
             activity_scrolled: None,
             quick: quick::Quick::new(Rc::clone(&services.hotkeys)),
+            folders: Rc::clone(&services.folders),
+            picking: false,
             _subs: subs,
         };
         shell.sync_quick_hotkey();
@@ -771,6 +785,59 @@ impl Shell {
     /// user ⌘-clicked); the band's action opens it (`band_act`).
     fn ask_open_link(&mut self, url: String, cx: &mut Context<Self>) {
         self.core.with_mut(|c| c.ask_open_link(url));
+        cx.notify();
+    }
+
+    /// Add repo: show the folder picker; the folders chosen are added as the band's Enter
+    /// would add a path (`core.add_picked_repos`), a cancel adds nothing. The answer comes
+    /// later, so it is applied in a spawned update, never inside a `SharedCore` step.
+    pub fn pick_folders(&mut self, cx: &mut Context<Self>) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let picked = self.folders.pick(cx);
+        cx.spawn(async move |this, cx| {
+            let paths = picked.await.ok().and_then(Result::ok).flatten();
+            this.update(cx, |shell, cx| {
+                shell.folders_picked(paths.unwrap_or_default(), cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The picker answered (or folders were dropped on the sidebar): add them.
+    fn folders_picked(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.picking = false;
+        if !paths.is_empty() {
+            self.core.with_mut(|c| {
+                c.add_picked_repos(paths);
+                // The pump polls the adds; the jobs wake it as each lands.
+                c.waker.wake();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Items dropped from Finder on the sidebar: each folder is added as a picked one. Files
+    /// are left out with a Warning (git's check would add the folder holding them).
+    pub(crate) fn folders_dropped(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+        if !files.is_empty() {
+            self.warn(DROP_FILES_NOTICE.to_owned(), cx);
+        }
+        if folders.is_empty() {
+            return;
+        }
+        self.core.with_mut(|c| {
+            c.add_picked_repos(folders);
+            c.waker.wake();
+        });
         cx.notify();
     }
 
@@ -1154,6 +1221,13 @@ impl Shell {
         } else if keyboard && window.focused(cx).is_none() {
             // No pane to type in (the worktree's last tab closed): the shell keeps the keys,
             // so its chords still run.
+            window.focus(&self.focus, cx);
+        }
+        // No pane to type into (no repo yet, an empty worktree) and nothing in the shell holds
+        // the keys (the window's root has them, whose context has no workspace chords): the
+        // shell takes them, so its chords still act (⌘O on a first launch). A pane that
+        // appears later takes them back (`moved` above).
+        if focused.is_none() && keyboard && !self.focus.contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
         self.keyboard = focused;
@@ -1543,7 +1617,15 @@ impl Shell {
                     .tab_status(tab_status)
                     .into_any_element()
             };
-            children.push(place(side).child(body).into_any_element());
+            // Folders dropped from Finder on the sidebar are added as repos.
+            children.push(
+                place(side)
+                    .on_drop(cx.listener(|shell, paths: &gpui::ExternalPaths, _, cx| {
+                        shell.folders_dropped(paths.paths().to_vec(), cx);
+                    }))
+                    .child(body)
+                    .into_any_element(),
+            );
         }
         {
             let status = layout.frame.status;
@@ -1706,17 +1788,27 @@ impl Shell {
     /// The band's fields follow the dialog (made once, the keyboard given to it); the ⚙
     /// popover closes under a band; CHANGES takes the keyboard when nothing over it has it.
     fn sync_band(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (kind, others) = self.core.with(|core| {
+        let (kind, others, seed) = self.core.with(|core| {
+            use twenty2nd_core::workspace::dialogs_flow::Dialog;
+            let path = match core.dialog() {
+                Some(Dialog::AddRepo { input, .. }) => input.clone(),
+                _ => String::new(),
+            };
+            let seed = crate::band::Seed {
+                path,
+                home: core.home.clone(),
+            };
             (
                 core.dialog().map(crate::band::identity),
                 core.accounts_band_here() || core.launcher.is_some(),
+                seed,
             )
         });
         if kind.is_some() && self.popover.read(cx).is_open() {
             self.popover.update(cx, |p, _| p.close());
         }
         let open = kind.is_some();
-        crate::band::sync(&mut self.band, kind, window, cx);
+        crate::band::sync(&mut self.band, kind, seed, window, cx);
         if let Some((view, _)) = &self.changes {
             let free = !open
                 && !others
@@ -1837,6 +1929,34 @@ impl Shell {
         cx.notify();
     }
 
+    /// Tab in Add repo's path field: complete the path against the folders on disk (the
+    /// field and the dialog both take it). False when nothing would change.
+    fn complete_path(&mut self, cx: &mut Context<Self>) -> bool {
+        use twenty2nd_core::workspace::dialogs::complete_dir;
+        use twenty2nd_core::workspace::dialogs_flow::Dialog;
+        let Some(field) = self.band.path.clone() else {
+            return false;
+        };
+        let done = self.core.with_mut(|core| {
+            let home = core.home.clone()?;
+            let Some(Dialog::AddRepo {
+                input, busy: None, ..
+            }) = core.dialog_mut()
+            else {
+                return None;
+            };
+            let done = complete_dir(input, &home)?;
+            input.clone_from(&done);
+            Some(done)
+        });
+        let Some(done) = done else {
+            return false;
+        };
+        field.update(cx, |f, cx| f.set_text(&done, cx));
+        cx.notify();
+        true
+    }
+
     /// A band field's event: its text goes into the dialog; Enter and Esc act as the band's.
     pub fn band_field(
         &mut self,
@@ -1847,6 +1967,10 @@ impl Shell {
     ) {
         use crate::kit::text_field::{FieldEvent, NavKey};
         if *ev == FieldEvent::Nav(NavKey::Tab) {
+            // Add repo's path: Tab completes it while there is something to complete.
+            if f == crate::band::Field::Path && self.complete_path(cx) {
+                return;
+            }
             self.band_walk(false, window, cx);
             return;
         }

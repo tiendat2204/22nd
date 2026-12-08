@@ -476,6 +476,10 @@ impl RenderOnce for Sidebar {
         // The worktree rows, unless a list (G7) takes their place.
         let rows: Vec<AnyElement> = match list {
             Some(_) => Vec::new(),
+            // No repo yet: one clear way in instead of an empty list.
+            None if model.repos.is_empty() && model.other.is_empty() => {
+                vec![empty_state(&ctx).into_any_element()]
+            }
             None => list_layout(0.0, &model)
                 .into_iter()
                 .enumerate()
@@ -1070,6 +1074,56 @@ fn trash_glyph() -> Div {
 fn tip(s: &'static str, cx: &mut App) -> gpui::AnyView {
     use gpui::AppContext as _;
     cx.new(|_| crate::kit::button::Tip(s.into())).into()
+}
+
+/// The empty state's button label (the folder picker opens on it).
+pub const EMPTY_ADD: &str = "Add Repo…";
+
+/// The list with no repo yet: a short line and the Add Repo… button (the folder picker, as
+/// ⌘O), with its shortcut. Folders dropped on the sidebar are added too.
+fn empty_state(ctx: &Ctx) -> impl IntoElement {
+    let c = ctx.c;
+    let add = ctx.emit(SidebarAction::AddRepo);
+    let (side_font, side) = font_for(TextStyle::Side);
+    let cap = font_for(TextStyle::Cap).1;
+    let hover = hsla(c.row_fill_hover);
+    let button = div()
+        .id("side-empty-add")
+        .debug_selector(|| "side-empty-add".into())
+        .flex()
+        .items_center()
+        .gap(px(GAP))
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(hsla(c.rule))
+        .bg(hsla(ctx.theme.card))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(move |_, window, cx| add(window, cx))
+        .child(icon(Icon::FolderPlus, GLYPH, hsla(c.title)))
+        .child(text(EMPTY_ADD, TextStyle::Side, c.title))
+        .child(div().flex_1())
+        .child(text("⌘O", TextStyle::Mono(cap), c.shortcut));
+    div()
+        .debug_selector(|| "side-empty".into())
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .px(px(PAD))
+        .pt(px(14.))
+        .child(text("No repos yet", TextStyle::Strong(side), c.title))
+        .child(
+            div()
+                .font(side_font)
+                .text_size(px(side))
+                .line_height(px(line_height(side)))
+                .text_color(hsla(c.caption))
+                .child("Add a git repository or any folder, or drop folders here."),
+        )
+        .child(button)
 }
 
 fn add_repo_row(ctx: &Ctx) -> impl IntoElement {

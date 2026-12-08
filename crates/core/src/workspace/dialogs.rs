@@ -21,6 +21,62 @@ pub fn expand_tilde(input: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// `path` as the Add repo band shows it: under `home`, as `~/…` (the home itself is `~`).
+pub fn collapse_home(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Tab in the Add repo band: `input` completed against the directories on disk (`~`
+/// expanded against `home`; files never match). The last path component is the prefix: one
+/// matching directory completes to its name and a `/`, several to their longest common
+/// prefix. Hidden directories match only a prefix that starts with `.`. `None` when nothing
+/// would change (no match, nothing in common beyond the prefix, an empty or relative path).
+pub fn complete_dir(input: &str, home: &Path) -> Option<String> {
+    let input = input.trim_start();
+    if input == "~" {
+        return Some("~/".to_owned());
+    }
+    if !(input.starts_with('/') || input.starts_with("~/")) {
+        return None;
+    }
+    // What the user typed up to the last `/` stays as typed (`~` kept).
+    let cut = input.rfind('/')? + 1;
+    let (parent, prefix) = input.split_at(cut);
+    let dir = expand_tilde(parent, home);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let hidden_ok = !name.starts_with('.') || prefix.starts_with('.');
+            // `Path::is_dir` follows symlinks: a link to a directory completes too.
+            (hidden_ok && name.starts_with(prefix) && e.path().is_dir()).then_some(name)
+        })
+        .collect();
+    names.sort();
+    let done = match names.as_slice() {
+        [] => return None,
+        [one] => format!("{one}/"),
+        [first, rest @ ..] => {
+            let mut common = first.as_str();
+            for n in rest {
+                let end = common
+                    .char_indices()
+                    .zip(n.chars())
+                    .find(|((_, a), b)| a != b)
+                    .map_or(common.len().min(n.len()), |((i, _), _)| i);
+                common = &common[..end];
+            }
+            common.to_owned()
+        }
+    };
+    (done != prefix).then(|| format!("{parent}{done}"))
+}
+
 /// Cheap checks before asking git (which has the final say).
 pub fn validate_branch_name(name: &str) -> Result<(), &'static str> {
     if name.trim().is_empty() {
@@ -915,6 +971,54 @@ mod tests {
         );
         assert_eq!(expand_tilde("/abs/path", home), PathBuf::from("/abs/path"));
         assert_eq!(expand_tilde("~other/x", home), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn collapse_home_cases() {
+        let home = Path::new("/Users/me");
+        assert_eq!(collapse_home(Path::new("/Users/me"), home), "~");
+        assert_eq!(
+            collapse_home(Path::new("/Users/me/code/x"), home),
+            "~/code/x"
+        );
+        assert_eq!(collapse_home(Path::new("/Users/meow"), home), "/Users/meow");
+        assert_eq!(collapse_home(Path::new("/tmp/a"), home), "/tmp/a");
+    }
+
+    #[test]
+    fn complete_dir_completes_directories_only() {
+        let tmp = crate::test_env::tempdir();
+        let home = tmp.path();
+        for d in [
+            "code/alpha",
+            "code/alps",
+            "code/beta",
+            "code/.hidden",
+            "solo/only",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("code/alpine.txt"), "").unwrap();
+        std::fs::write(home.join("code/bet.txt"), "").unwrap();
+        let c = |s: &str| complete_dir(s, home);
+        // `~` stays as typed; one match ends with `/`.
+        assert_eq!(c("~"), Some("~/".to_owned()));
+        assert_eq!(c("~/co"), Some("~/code/".to_owned()));
+        assert_eq!(c("~/solo/"), Some("~/solo/only/".to_owned()));
+        // Several: their longest common prefix; a file never counts.
+        assert_eq!(c("~/code/a"), Some("~/code/alp".to_owned()));
+        assert_eq!(c("~/code/alp"), None, "nothing more in common");
+        assert_eq!(c("~/code/b"), Some("~/code/beta/".to_owned()));
+        // Hidden only on a `.` prefix.
+        assert_eq!(c("~/code/."), Some("~/code/.hidden/".to_owned()));
+        assert_eq!(c("~/code/x"), None);
+        // An absolute path completes the same way.
+        let abs = format!("{}/so", home.display());
+        assert_eq!(c(&abs), Some(format!("{}/solo/", home.display())));
+        // Nothing to go on.
+        assert_eq!(c(""), None);
+        assert_eq!(c("code/a"), None);
+        assert_eq!(c("~/missing/a"), None);
     }
 
     #[test]

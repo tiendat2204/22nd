@@ -176,6 +176,11 @@ impl TextField {
         self.focus.clone()
     }
 
+    /// The text shown while the field is empty.
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     /// Replace the text shown while the field is empty.
     pub fn set_placeholder(&mut self, s: &str, cx: &mut Context<Self>) {
         if self.placeholder != s {

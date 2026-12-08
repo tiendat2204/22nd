@@ -927,6 +927,7 @@ fn no_keys_reach_ptys_from_new_chords() {
                         | Command::SelectAllInPane
                         | Command::RenameTab
                         | Command::RenamePane
+                        | Command::AddRepoByPath
                 ),
                 "{c:?} lost its Mac chord"
             );
