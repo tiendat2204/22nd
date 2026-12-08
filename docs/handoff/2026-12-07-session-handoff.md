@@ -6,6 +6,100 @@ task-level detail under `.superpowers/sdd/` (force-added to git for this handoff
 directory there has a `progress.md` ledger, one `task-<ID>-brief.md` per task, and one
 `task-<ID>-report.md` per finished task, including its fix rounds.
 
+## Mac run of 2026-12-08: results
+
+The first Mac run of batches E, F and G and of the Ghostty tests. macOS (Darwin 27), aarch64, from `main` at 7efe7bd
+(batches E–G merged). Two test lanes ran: the main workspace and the gpui suite. Three agents did the hand checks in
+the background, each on its own debug instance with its own `TWENTY2ND_HOME`, driven with `orca computer`.
+
+- Sources, in `.superpowers/sdd/rex-parity-3/`: `mac-run-core.md` (main lane, with its Fixes section),
+  `mac-run-gpui.md` (gpui lane), `mac-hand-G1-G5-G6.md`, `mac-hand-G2-G3-G4.md`, `mac-hand-G7-G8.md`,
+  `task-parked-delete-report.md` (with its two follow-ups), and `progress.md` ("Mac run 2026-12-08").
+- Gaps left: `docs/handoff/KNOWN-GAPS.md`, "Mac run of 2026-12-08: gaps left" (G130–G137). Parity rows for batches E,
+  F and G (G85, G117) are now P60–P72 in `docs/handoff/gpui-parity.md`.
+
+### What ran and what passed
+
+| Run | Result |
+|---|---|
+| `cargo test --workspace --no-fail-fast` | Green apart from 3 tests (daemon stall bound, 2 core paste tests; fixed, below). 21 more targets were reported failed but never ran: the shared target's pruner removed their binaries mid-run. All 21 pass on a rerun |
+| G30, the 8 core tests that fail on Windows | 8/8 pass on the Mac, so G30 is Windows-only |
+| G6 core filters (step 3 of batch G's list) | 25 passed |
+| Ghostty, `cargo test -p twenty2nd-term --features ghostty` | 5 failed, 330 passed (all fixed, below). Clippy `--features ghostty -D warnings` clean |
+| The same with `TWENTY2ND_ENGINE=alacritty` (Ghostty gate line 3) | 3 failed, 332 passed: the 3 engine-level tests above |
+| Targeted reruns E1, E3, E7, F1 and F6 (core, daemon, agent, client, notify, term) | All pass |
+| gpui suite, `crates/app-gpui/scripts/cargo.sh test --no-fail-fast` | 18 failures in 7 targets, all deterministic (3/3 alone): 3 code bugs, 4 test assumptions. Every other target, E1–G8 alike, passes. One new flake: `dock_badge_follows_a_matrix_change_at_once` failed once under load and passed 3/3 alone |
+| After the fixes | term with Ghostty: 391 passed on both engines; term default features: 302; proto, daemon, client and core all pass (core lib 1128, daemon e2e 42, handoff 28, client 35); egui light 423; clippy native and Windows clean. gpui: whole suite green in the lane's scratch worktree apart from the flake |
+| `scripts/measure-rss.sh --idle 60 --app gpui` | Skipped: it opens a window and sends ⌘T through System Events, which needs the foreground |
+| Hand checks | **G1/G5/G6: 16 PASS, 0 FAIL, 11 SKIPPED. G2/G3/G4: 30 PASS, 0 FAIL, 15 SKIPPED. G7/G8: 15 PASS, 0 FAIL, 3 SKIPPED.** In all 61 PASS, 0 FAIL, 29 SKIPPED. A stand-in that passed while its real entry point (the palette or a system panel) could not be driven counts as SKIPPED |
+
+### Failures, causes and fixes
+
+| Failure | Cause | Fix |
+|---|---|---|
+| daemon `registry::tests::stalled_client_memory_is_bounded` | The test's bound was out of date: F1 adds a Report per exiting session | Bound per kind per session: Dirty, Info, Report (df7af11, 6182962) |
+| core `terminal::paste` `an_odd_extension_becomes_img`, `the_sweep_removes_pasted_images_older_than_24_hours_only` | The fixtures used a 0755 tempdir, which the paste-dir check rightly refuses | A 0700 subdir for the G2 tests (cea094c). From the Codex review: also refuse a group-writable, non-sticky parent (8c2b0b0) |
+| term `query_replies_match_alacritty` | Expected (GE10 "capture on the Mac"): Ghostty answers DECRQSS-SGR with `ESC P 1 $ r 0 m ESC \`, alacritty answers nothing | Pinned the captured bytes (f010537) |
+| term `snapshot_matches_alacritty_on_corpus` | SGR 21 differs: Ghostty draws a double underline, alacritty cancels bold | The corpus uses `4:2` (f010537). The difference stays (G133) |
+| term `ghostty_alt_screen_long_history_round_trip` | libghostty-vt trims history in whole pages: 5000 lines kept 4793 | Bound relaxed to 4/5 and the module doc corrected (f010537); G134 |
+| term `session::unix::tests::prompt::alt_screen_shrink_then_exit_then_jump`, `alt_screen_grow_then_exit_then_jump` | **Real gap on the shipping engine.** Ghostty's `resize` on the alternate screen called `lose_count()`, so resizing the window or a split while vim, htop or Claude was open dropped every prompt mark and ⌘↑/⌘↓ stopped working | The engine records the primary history size on entry, pins its oldest row, and counts the change on leaving (alacritty's P3 rule); the marks go only when that cannot be measured (f010537). Review lows in G131, G132 |
+| Codex #1 on the run (no test failed) | Deleting a worktree after an app restart missed sessions parked by the earlier app run (`List` hides parked sessions); they ran in the deleted directory until their TTL (≤ 600 s) | `ClientMsg::ListParked` / `DaemonMsg::ParkedList`, and the delete stops those sessions too (750926e); a second list after it, and the switch-off for an old daemon keyed by pid and epoch (97ee4fe, 186fe3f). The daemon now skips client frames it cannot decode and answers `UNKNOWN_REQUEST` when it can find the req; a proto test enforces that appended `ClientMsg`s carry `req` first. Protocol stays 7, handoff 4. Lows in G135 |
+| gpui F6 `header ports_chip_shows_first_port_and_count` | **Code bug:** the pump's `Seen` fingerprint left out ports, so the chip showed or went only on the next unrelated redraw | `Seen` includes each session's ports (f10a189) |
+| gpui D2 `notify stale_click_for_a_worktree_with_no_tabs_opens_one_shell` | **Code bug:** after the last tab of the selected worktree closes, nothing takes the focus, so every chord is dead until a click | The shell takes the focus back when nothing has it (c7299e1) |
+| gpui F5 `--test quick` (all 6) | **Code bug, debug builds only:** `quick_mac::native()` hit a `debug_assert!` off the main thread before its `None` fallback | Check `MainThreadMarker` instead (93e36ef) |
+| gpui E4 `dnd a_drop_closes_the_launcher_as_an_outside_press` | Test: gpui's hover is false while the last input was a key; the harness dropped without a mouse move | The harness moves the pointer first, as a real drag does (f1089b1) |
+| gpui G1 `flows text_edit_keys_reach_the_focused_pty` | Test: a 4th column is too narrow, "pane too small to split" | Bind `split_down` (f1089b1) |
+| gpui F1/G3/G8 `resume_agents_toggle_writes_settings`, `links_open_apps_dropdown_writes_settings`, `autobalance_splits_toggle_writes_settings` | Test: the row is below the test window's visible area | Search for the row first (f1089b1) |
+| gpui G5 `keymap::tests::every_binding_parses_back_to_core` | Test: ⌃Tab / ⌃⇧Tab have no ⌘, so `mac_command` gives None | Skip the default alternatives (f1089b1) |
+| gpui G8 `settings_window search_filters_rows_and_jumps_to_first_hit` | Test: "Autobalance splits" puts a "split" hit on Interface, which comes before Shortcuts | Expect Interface (f1089b1) |
+
+The main-lane fixes above are merged into `gpui-port`. The four gpui-lane commits (f10a189, c7299e1, 93e36ef,
+f1089b1) are on branch `mac-gpui` and were not yet merged into `gpui-port` when this was written.
+
+### Hand checks: findings
+
+- **F1: the first ⌘← after Reload Keybindings is swallowed.** Seen twice with the reload run from a rebound chord
+  (⇧⌘U): the first press of the newly bound chord neither split nor reached the shell; the second worked. Being fixed.
+- **Stale frames.** With the alacritty engine in an inactive window, every frame was one input late (G5 F2). A
+  non-key window kept the old theme until its next input (G7). A fully covered window stopped repainting while still
+  taking input. The state was right each time (`layout.json`, the clipboard, later frames). This looks like occlusion
+  or background capture, not the app; being verified in the foreground.
+- vim: ⌘← sends ^A (normal mode increments a number, insert mode re-inserts the last insert) and ⌥→ sends ESC f
+  (leaves insert mode and arms an `f` motion) (G136).
+- G4's wide character at the wrap: Ghostty selects across the wrap, alacritty stops at the row end (G106, expected).
+- Edit → Select All (⌘A) does nothing in a terminal pane: it is the text field's `SelectAll` (G5 check 8).
+- ⌃⌘F: the View menu's Enter Full Screen shows 🌐F (fn + F), not ⌃⌘F; it was only read, not pressed.
+- The gpui lane adds three hand checks (`mac-run-gpui.md`): drop a Finder file without moving the pointer over the
+  window first (E4); a `python3 -m http.server` in an idle pane shows its chip at once and drops it when stopped (F6);
+  in a worktree with no tabs left, ⌘T and ⌥⌘↓ work (D2).
+- Method notes for the next hand-check run are in G137.
+
+### Skipped, and why
+
+- **Typing into the palette needs the foreground.** The launcher focuses its field only in an active window and closes
+  on an activation change, so background keys closed it with no text. That skipped all of G6 (7 checks), G1's
+  "Reload Keybindings" row, G5's ⌘K "select all in pane", G7's imported-theme palette row and G8's "balance splits"
+  row. Stand-ins through `keybindings.json` chords passed for the last four.
+- **⌃⌘F full screen:** it would take over the owner's screen.
+- **The fn chords (⌘fn↑/↓/←/→):** `orca computer` cannot add the fn modifier. The PageUp, PageDown, Home and End key
+  codes passed.
+- **Held-⌘ hover:** background input has no hover or held modifier, so G3's underline, pointer and colour checks
+  (3.1, 3.3, 3.15–3.17) did not run; a ⌘-click still showed the underline extent.
+- **Opening the browser, Finder or Mail:** G3's web-link opens, Enter on the Ask band, Always, and Quick Terminal's
+  link check would open apps on the owner's screen.
+- **The system Open panel:** G7's Import… panel is out of process and took no background input; a theme file placed
+  in `$H/themes/` stood in and passed.
+- **fish is not installed:** G1's fish line and G2's `x\';open -a Calculator;#` check.
+- Also skipped: a root-owned paste dir (needs sudo), word and line drags after a double- or triple-click (`orca`'s drag
+  is one press), the system double-click speed, and a kill from a second client (G8).
+
+### Still to check in the foreground
+
+1. **G6, Rename Tab / Rename Pane:** all 7 checks.
+2. **F1:** the first ⌘← after a reload, through the palette's Reload Keybindings row (being fixed).
+3. **Occlusion-related staleness:** the one-input-late frames on alacritty, the non-key repaint after a theme pick,
+   and the covered window (being verified).
+
 ## Night of 2026-12-08: Rex parity batch G (read first on the Mac)
 
 Owner, going to sleep: "cứ dựa theo rex mà làm đi"; "research xem rex còn gì áp dụng được nữa không (uiux)"; "research
