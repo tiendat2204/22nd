@@ -252,9 +252,10 @@ fn search_filters_rows_and_jumps_to_first_hit() {
     assert_eq!(query(&mut h, &v), "SPLIT");
     assert_eq!(
         page(&mut h, &v),
-        Page::Shortcuts,
-        "Accounts has no hit: the first page with one opens"
+        Page::Interface,
+        "Accounts has no hit: the first page with one opens (G8's Autobalance splits)"
     );
+    h.update_entity(&v, |v, w, cx| v.go(Page::Shortcuts, w, cx));
     for shown in [
         "row-split-pane-right",
         "row-split-pane-down",
@@ -529,6 +530,8 @@ fn links_open_apps_dropdown_writes_settings() {
     h.open();
     open_on(&mut h, Some(Page::Terminal));
     assert_eq!(settings(&mut h).links_open_apps, LinksOpenApps::Ask);
+    let sv = view(&mut h);
+    set_query(&mut h, &sv, "links");
     h.click_on("links-that-open-apps-dd-trigger");
     h.click_on("links-that-open-apps-dd-opt-2");
     assert_eq!(settings(&mut h).links_open_apps, LinksOpenApps::Never);
@@ -557,6 +560,8 @@ fn resume_agents_toggle_writes_settings() {
     h.open();
     open_on(&mut h, Some(Page::Interface));
     assert!(settings(&mut h).resume_agents);
+    let sv = view(&mut h);
+    set_query(&mut h, &sv, "resume");
     h.click_on("resume-agents-toggle");
     assert!(!settings(&mut h).resume_agents);
     h.click_on("resume-agents-toggle");
@@ -570,6 +575,8 @@ fn autobalance_splits_toggle_writes_settings() {
     h.open();
     open_on(&mut h, Some(Page::Interface));
     assert!(!settings(&mut h).autobalance_splits);
+    let sv = view(&mut h);
+    set_query(&mut h, &sv, "autobalance");
     h.click_on("autobalance-splits-toggle");
     assert!(settings(&mut h).autobalance_splits);
     h.click_on("autobalance-splits-toggle");

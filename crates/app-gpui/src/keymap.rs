@@ -415,7 +415,12 @@ mod tests {
                     assert_eq!(ks, &want, "{c:?}");
                 }
                 (Some(c), _) => {
-                    assert_eq!(command_for_on(Platform::Mac, key, m), Some(c), "{ks:?}")
+                    // G5's ⌃Tab / ⌃⇧Tab are default alternatives only, not in core's macOS table.
+                    let alt =
+                        twenty2nd_core::keybindings::default_alternatives(c).contains(&(key, m));
+                    if !alt {
+                        assert_eq!(command_for_on(Platform::Mac, key, m), Some(c), "{ks:?}")
+                    }
                 }
                 (None, Some(vk)) => {
                     assert_eq!(view_key_on(Platform::Mac, key, m), Some(vk), "{ks:?}")
