@@ -161,16 +161,23 @@ fn detail_follows_foreground_change() {
     let d = Daemon::start();
     let mut s = d.connect();
     let id = spawn(&mut s, "/bin/sh", &["-i"]);
-    write_frame(
-        &mut s,
-        &ClientMsg::Input {
-            session: id,
-            bytes: b"sleep 1; exec sleep 30\r".to_vec(),
-        },
-    )
-    .unwrap();
+    let input = |s: &mut UnixStream, bytes: &[u8]| {
+        write_frame(
+            s,
+            &ClientMsg::Input {
+                session: id,
+                bytes: bytes.to_vec(),
+            },
+        )
+        .unwrap();
+    };
+    input(&mut s, b"sleep 30\r");
     let first = wait_detail(&mut s, id, "first sleep", |d| d.fg_name == "sleep");
-    std::thread::sleep(Duration::from_secs(2));
+    // ^C (the line discipline signals the foreground job), then the next foreground program:
+    // the change happens when the test says so, not after a sleep it may poll too late for.
+    // A new child, not `exec`: an exec'd shell keeps the shell's (earlier) start time.
+    input(&mut s, b"\x03");
+    input(&mut s, b"sleep 31\r");
     let second = wait_detail(&mut s, id, "a different sleep", |d| {
         d.fg_name == "sleep" && d.fg_pid != first.fg_pid
     });

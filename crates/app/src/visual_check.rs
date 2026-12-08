@@ -114,12 +114,7 @@ fn main_state() -> Harness {
         state: AgentState::Running,
         attention: false,
     };
-    if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
-        i.status = running;
-    }
-    if let Some(i) = h.view.core.infos.get_mut(&first) {
-        i.status = running;
-    }
+    h.edit_info(first, |i| i.status = running);
     h
 }
 

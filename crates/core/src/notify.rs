@@ -1178,10 +1178,15 @@ mod tests {
     struct Gate {
         open: Arc<(Mutex<bool>, Condvar)>,
         sent: Arc<Mutex<Vec<Notification>>>,
+        /// Set once the worker is inside `notify` (past its last config check).
+        inside: Inside,
     }
+
+    type Inside = Arc<std::sync::atomic::AtomicBool>;
 
     impl Notifier for Gate {
         fn notify(&self, n: &Notification) -> io::Result<()> {
+            self.inside.store(true, Ordering::SeqCst);
             let (m, cv) = &*self.open;
             let mut g = m.lock().unwrap();
             while !*g {
@@ -1193,11 +1198,13 @@ mod tests {
     }
 
     /// Waits (generously: only a failure takes long) until the worker has taken the queued
-    /// item out of the queue, i.e. it is inside the closed gate; items pushed after this
-    /// point queue up behind it, whatever the machine's load.
-    fn wait_taken(d: &Delivery) {
+    /// item out of the queue and is inside the closed gate; items pushed and settings changed
+    /// after this point act on what comes behind it, whatever the machine's load. (Out of
+    /// the queue alone is not enough: the worker checks the settings once more before the
+    /// gate, and a change landing in between would drop the blocker.)
+    fn wait_taken(d: &Delivery, inside: &Inside) {
         let end = Instant::now() + Duration::from_secs(10);
-        while !Delivery::lock(&d.shared).items.is_empty() {
+        while !Delivery::lock(&d.shared).items.is_empty() || !inside.load(Ordering::SeqCst) {
             assert!(Instant::now() < end, "the worker never took the item");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1227,19 +1234,12 @@ mod tests {
 
     #[test]
     fn delivery_is_bounded_coalesced_and_never_blocks_the_producer() {
-        let open = Arc::new((Mutex::new(false), Condvar::new()));
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let d = Delivery::start(
-            Box::new(Gate {
-                open: Arc::clone(&open),
-                sent: Arc::clone(&sent),
-            }),
-            NotifyConfig::default(),
-        );
+        let (open, sent, inside, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         // The worker takes session 0 and blocks inside the notifier.
         d.push(now, None, note(0, "first"));
-        wait_taken(&d);
+        wait_taken(&d, &inside);
         let t = Instant::now();
         for s in 1..=30 {
             d.push(now, None, note(s, "x"));
@@ -1263,20 +1263,13 @@ mod tests {
 
     #[test]
     fn stale_notifications_are_dropped() {
-        let open = Arc::new((Mutex::new(false), Condvar::new()));
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let d = Delivery::start(
-            Box::new(Gate {
-                open: Arc::clone(&open),
-                sent: Arc::clone(&sent),
-            }),
-            NotifyConfig::default(),
-        );
+        let (open, sent, inside, g) = gate();
+        let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let old = Instant::now()
             .checked_sub(STALE + Duration::from_secs(5))
             .expect("monotonic clock far enough from its origin");
         d.push(Instant::now(), None, note(0, "blocker"));
-        wait_taken(&d);
+        wait_taken(&d, &inside);
         d.push(old, None, note(1, "stale"));
         d.push(Instant::now(), None, note(2, "fresh"));
         *open.0.lock().unwrap() = true;
@@ -1333,14 +1326,16 @@ mod tests {
     type OpenGate = Arc<(Mutex<bool>, Condvar)>;
     type SentLog = Arc<Mutex<Vec<Notification>>>;
 
-    fn gate() -> (OpenGate, SentLog, Gate) {
+    fn gate() -> (OpenGate, SentLog, Inside, Gate) {
         let open = Arc::new((Mutex::new(false), Condvar::new()));
         let sent = Arc::new(Mutex::new(Vec::new()));
+        let inside = Inside::default();
         let g = Gate {
             open: Arc::clone(&open),
             sent: Arc::clone(&sent),
+            inside: Arc::clone(&inside),
         };
-        (open, sent, g)
+        (open, sent, inside, g)
     }
 
     fn release(open: &(Mutex<bool>, Condvar)) {
@@ -1350,11 +1345,11 @@ mod tests {
 
     #[test]
     fn turning_a_tool_off_purges_its_queued_items() {
-        let (open, sent, g) = gate();
+        let (open, sent, inside, g) = gate();
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Codex), note(0, "blocker"));
-        wait_taken(&d);
+        wait_taken(&d, &inside);
         d.push(now, Some(AgentKind::Claude), note(1, "claude"));
         d.push(now, Some(AgentKind::Codex), note(2, "codex"));
         let off = NotifyConfig {
@@ -1377,11 +1372,11 @@ mod tests {
     /// dropped (its session ids belong to the old epoch); the one being delivered is not.
     #[test]
     fn drop_queued_forgets_what_waits() {
-        let (open, sent, g) = gate();
+        let (open, sent, inside, g) = gate();
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
-        wait_taken(&d);
+        wait_taken(&d, &inside);
         d.push(now, Some(AgentKind::Claude), note(1, "old epoch"));
         d.push(now, Some(AgentKind::Claude), note(2, "old epoch too"));
         d.drop_queued();
@@ -1393,11 +1388,11 @@ mod tests {
 
     #[test]
     fn the_master_switch_purges_everything_queued() {
-        let (open, sent, g) = gate();
+        let (open, sent, inside, g) = gate();
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
-        wait_taken(&d);
+        wait_taken(&d, &inside);
         d.push(now, Some(AgentKind::Claude), note(1, "queued"));
         d.set_config(NotifyConfig {
             notifications_enabled: false,
@@ -1409,11 +1404,11 @@ mod tests {
 
     #[test]
     fn the_worker_rechecks_the_config_before_delivering() {
-        let (open, sent, g) = gate();
+        let (open, sent, inside, g) = gate();
         let d = Delivery::start(Box::new(g), NotifyConfig::default());
         let now = Instant::now();
         d.push(now, Some(AgentKind::Claude), note(0, "blocker"));
-        wait_taken(&d);
+        wait_taken(&d, &inside);
         d.push(now, Some(AgentKind::Claude), note(1, "queued"));
         // Take the item out of the queue as the worker would, then flip the switch.
         d.set_config(NotifyConfig {
@@ -1431,7 +1426,7 @@ mod tests {
     #[test]
     fn settings_reach_disk_even_while_delivery_is_blocked() {
         let dir = crate::test_env::tempdir();
-        let (open, _sent, g) = gate();
+        let (open, _sent, inside, g) = gate();
         let mut glue = NotifyGlue::new(
             NotifyConfig::default(),
             Some(dir.path().to_owned()),
@@ -1440,7 +1435,7 @@ mod tests {
         );
         // Park the worker inside the notifier.
         glue.delivery.push(Instant::now(), None, note(0, "blocker"));
-        wait_taken(&glue.delivery);
+        wait_taken(&glue.delivery, &inside);
         glue.update_config(|c| c.notify_codex = false);
         let t = Instant::now();
         drop(glue);

@@ -37,6 +37,24 @@ fn screen_text(scr: &Screen) -> String {
         .join("\n")
 }
 
+/// What the child was doing when a wait timed out (the screen alone cannot tell "never ran"
+/// from "ran, output lost"): its exit, foreground group, and `ps` line (state, command).
+fn child_state(s: &Session) -> String {
+    let pid = s.pid();
+    let ps = pid.map(|pid| {
+        std::process::Command::new("ps")
+            .args(["-o", "stat=,ucomm=,args=", "-p", &pid.to_string()])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_else(|e| format!("ps failed: {e}"))
+    });
+    format!(
+        "pid {pid:?} exited {:?} foreground pgid {:?} ps {ps:?}",
+        s.exited(),
+        s.foreground_pgid()
+    )
+}
+
 /// Polls `screen()` until `pred` holds or `timeout` elapses; panics with the last screen on timeout.
 fn wait_for(s: &Session, pred: impl Fn(&Screen) -> bool, timeout: Duration) -> Screen {
     let start = Instant::now();
@@ -46,7 +64,11 @@ fn wait_for(s: &Session, pred: impl Fn(&Screen) -> bool, timeout: Duration) -> S
             return scr;
         }
         if start.elapsed() > timeout {
-            panic!("timed out; screen was:\n{}", screen_text(&scr));
+            panic!(
+                "timed out; {}; screen was:\n{}",
+                child_state(s),
+                screen_text(&scr)
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     }

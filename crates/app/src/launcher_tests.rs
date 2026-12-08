@@ -56,28 +56,16 @@ fn plate(h: &Harness) -> Rect {
 }
 
 fn set_agent(h: &mut Harness, id: SessionId, agent: AgentKind) {
-    h.no_refresh_in_flight();
     let status = twenty2nd_proto::AgentStatus {
         agent: Some(agent),
         state: AgentState::Running,
         attention: false,
     };
-    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
-        i.status = status;
-    }
-    if let Some(i) = h.view.core.infos.get_mut(&id) {
-        i.status = status;
-    }
+    h.edit_info(id, |i| i.status = status);
 }
 
 fn set_title(h: &mut Harness, id: SessionId, title: &str) {
-    h.no_refresh_in_flight();
-    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
-        i.title = Some(title.into());
-    }
-    if let Some(i) = h.view.core.infos.get_mut(&id) {
-        i.title = Some(title.into());
-    }
+    h.edit_info(id, |i| i.title = Some(title.into()));
 }
 
 pub(super) fn cmd_alt_key(h: &mut Harness, key: egui::Key) {

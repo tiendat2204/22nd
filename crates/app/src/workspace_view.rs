@@ -1591,9 +1591,18 @@ fn buttons(ui: &mut egui::Ui, f: Foot<'_>) -> (bool, bool) {
             .add_enabled_ui(f.enabled || f.busy.is_some(), |ui| plate.show(ui))
             .inner
             .clicked();
-        let cancel = controls::plate(controls::Action::Cancel, None)
-            .shortcut("esc")
-            .show(ui);
+        // A fixed id: the band's lines above can change (a preview landing), and an id that
+        // moved with them would drop the focus Cancel was given in the band's first passes.
+        let cancel = ui
+            .scope_builder(
+                egui::UiBuilder::new().scope_id(egui::Id::unique("22nd-band-cancel")),
+                |ui| {
+                    controls::plate(controls::Action::Cancel, None)
+                        .shortcut("esc")
+                        .show(ui)
+                },
+            )
+            .inner;
         if f.focus_cancel && band_opened_now(ui) {
             cancel.request_focus();
         }
@@ -2424,6 +2433,18 @@ mod tests {
             self.until(|v| v.core.sessions_poll.is_none());
         }
 
+        /// Change `id`'s info in the backend and in the view's copy (when it has one), with
+        /// no sessions refresh in flight that could put the old answer back afterwards.
+        fn edit_info(&mut self, id: SessionId, f: impl Fn(&mut SessionInfo)) {
+            self.no_refresh_in_flight();
+            f(lock(&self.backend.infos)
+                .get_mut(&id)
+                .expect("the backend knows the session"));
+            if let Some(i) = self.view.core.infos.get_mut(&id) {
+                f(i);
+            }
+        }
+
         fn tab(&self) -> Tab {
             let sel = self.view.core.layout.selected.clone().unwrap();
             self.view.core.layout.worktrees[&sel]
@@ -2480,13 +2501,7 @@ mod tests {
             i.status = running;
             i.title = Some("⠋ Theme colours".into());
         };
-        h.no_refresh_in_flight();
-        if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
-            set(i);
-        }
-        if let Some(i) = h.view.core.infos.get_mut(&first) {
-            set(i);
-        }
+        h.edit_info(first, set);
         h.frame(vec![]);
         let info = h.view.tab_info(&h.tab());
         assert_eq!(info.title, "Theme colours");
@@ -2535,6 +2550,44 @@ mod tests {
         }]);
         h.frame(vec![]);
         assert!(h.view.core.dialog.is_none());
+    }
+
+    /// A slow preview (a big worktree's `git status`) lands after the band's first passes:
+    /// focus is on Cancel all the same, before and after the lines it brings.
+    #[test]
+    fn delete_band_focuses_cancel_after_a_slow_preview() {
+        let ws = memory_ws();
+        let mut h = Harness::with_shared(Arc::clone(&ws));
+        h.view.select(Path::new("/r/app-x"));
+        h.settle();
+        h.view
+            .open_delete(Path::new("/r/app"), Path::new("/r/app-x"));
+        // Hold the preview until the band has been up for a while.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let held: Arc<dyn Workspace> = ws.clone();
+        let slow = h.view.core.jobs.spawn(move || {
+            let _ = gate.recv();
+            dialogs::delete_preview(&*held, Path::new("/r/app"), Path::new("/r/app-x"))
+        });
+        match &mut h.view.core.dialog {
+            Some(Dialog::Delete { loading, .. }) => *loading = Some(slow),
+            _ => panic!("the delete band is open"),
+        }
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        let checking = h.ctx.memory(|m| m.focused());
+        assert!(checking.is_some(), "nothing focused while checking");
+        release.send(()).unwrap();
+        h.until(|v| delete_dialog(v).is_some_and(|(p, _, idle)| p.is_some() && idle));
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        assert_eq!(
+            h.ctx.memory(|m| m.focused()),
+            checking,
+            "focus stays on Cancel once the preview's lines are in"
+        );
     }
 
     #[test]

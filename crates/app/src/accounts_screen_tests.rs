@@ -1010,6 +1010,9 @@ fn gear_opens_and_esc_closes_popover() {
 fn outside_click_closes_popover() {
     let (_dir, home) = temp_accounts();
     let mut h = Harness::with_accounts(two_worktrees(), Some(home));
+    // The panel's startup jobs reshape the popover (and can open a band) when they land:
+    // let them finish so the title found below is still where the clicks go.
+    h.until(|v| v.core.accounts.idle());
     open_accounts(&mut h);
     // A click inside keeps it.
     let out = h.frame(vec![]);
@@ -1230,9 +1233,12 @@ fn popover_keeps_keys_from_the_terminal_and_idles() {
     let out = h.frame(vec![]);
     let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     // (The agent poll still runs once a second; that is the floor.)
+    let now = Instant::now();
     assert!(
         delay >= Duration::from_millis(500),
-        "repaint after {delay:?}"
+        "repaint after {delay:?} (layout save pending for {:?}, settings save for {:?})",
+        h.view.core.changed_at.map(|t| now - t),
+        h.view.core.settings_changed_at.map(|t| now - t),
     );
     h.frame(vec![esc()]);
     assert!(!h.view.popover.is_open());

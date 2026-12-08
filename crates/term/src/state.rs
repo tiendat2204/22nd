@@ -709,9 +709,12 @@ mod tests {
     /// alacritty_terminal of Cargo.lock.
     #[test]
     fn header_names_the_alacritty_version_in_cargo_lock() {
+        // Cargo sets the manifest dir at run time too: `env!` would bake in the checkout this
+        // binary was built in, which is gone once a reused target dir outlives it.
+        let manifest = std::env::var("CARGO_MANIFEST_DIR")
+            .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
         let lock =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
-                .expect("Cargo.lock");
+            std::fs::read_to_string(format!("{manifest}/../../Cargo.lock")).expect("Cargo.lock");
         let block = lock
             .split("[[package]]")
             .find(|b| b.contains("name = \"alacritty_terminal\""))
