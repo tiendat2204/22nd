@@ -598,9 +598,16 @@ fn a_pane_menu_across_a_flatten_closes_its_own_pane() {
     set_position(&mut r, TabBarPosition::Left);
     r.tick();
     assert_eq!(r.wt().group_count(), 1);
-    r.core.pane_clicked(ids[1], theirs, Some(Command::ClosePane));
+    r.core
+        .pane_clicked(ids[1], theirs, Some(Command::ClosePane));
     r.until(|c| c.closing.is_empty() && !c.undo.busy());
     r.tick();
-    assert!(r.wt().locate_pane(theirs).is_none(), "the menu's pane closed");
-    assert!(r.wt().locate_pane(mine).is_some(), "the focused tab's pane stays");
+    assert!(
+        r.wt().locate_pane(theirs).is_none(),
+        "the menu's pane closed"
+    );
+    assert!(
+        r.wt().locate_pane(mine).is_some(),
+        "the focused tab's pane stays"
+    );
 }
