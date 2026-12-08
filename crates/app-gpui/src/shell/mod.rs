@@ -1218,12 +1218,8 @@ impl Shell {
             {
                 window.focus(&handle, cx);
             }
-        } else if keyboard && window.focused(cx).is_none() {
-            // No pane to type in (the worktree's last tab closed): the shell keeps the keys,
-            // so its chords still run.
-            window.focus(&self.focus, cx);
         }
-        // No pane to type into (no repo yet, an empty worktree) and nothing in the shell holds
+        // No pane to type into (no repo yet, the worktree's last tab closed) and nothing in the shell holds
         // the keys (the window's root has them, whose context has no workspace chords): the
         // shell takes them, so its chords still act (⌘O on a first launch). A pane that
         // appears later takes them back (`moved` above).
