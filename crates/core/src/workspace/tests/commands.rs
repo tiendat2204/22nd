@@ -1652,3 +1652,36 @@ mod standard_chords {
         assert_eq!(r.run(Command::SelectAllInPane), Effects::default());
     }
 }
+
+/// G11 / Rex ⌘T: New Tab starts in the focused pane's directory (its last OSC 7 one, with
+/// `Features::program_status`), at the end of the focused group, selected; a directory that
+/// is gone, or the feature off (egui), starts it in the worktree as before.
+#[test]
+fn new_tab_inherits_the_focused_pane_cwd() {
+    use crate::fake_backend::lock;
+    let dir = crate::test_env::tempdir();
+    let here = dir.path().to_path_buf();
+    let last_cwd = |r: &Rig| {
+        lock(&r.backend.specs)
+            .last()
+            .and_then(|s| s.command.cwd.clone())
+    };
+    for (features, saved, want_here) in [
+        (crate::features::Features::GPUI, here.clone(), true),
+        (crate::features::Features::GPUI, here.join("gone"), false),
+        (crate::features::Features::NONE, here.clone(), false),
+    ] {
+        let mut r = Rig::new();
+        r.core.set_features(features);
+        let wt = r.core.layout.selected.clone().unwrap();
+        let pane = r.tab().focused;
+        r.core.layout.pane_cwd.insert(pane.0, saved.clone());
+        let tabs = r.wt().tabs().count();
+        r.command(Command::NewTab);
+        let want = if want_here { here.clone() } else { wt.clone() };
+        assert_eq!(last_cwd(&r), Some(want), "{saved:?}");
+        assert_eq!(r.wt().tabs().count(), tabs + 1);
+        let g = r.wt().group(r.wt().focused).unwrap().clone();
+        assert_eq!(g.active + 1, g.tabs.len(), "the last tab, selected");
+    }
+}

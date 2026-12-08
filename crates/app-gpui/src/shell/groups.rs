@@ -202,8 +202,8 @@ pub struct Layout {
     pub column: Rect,
     pub groups: Vec<GroupPlan>,
     pub dividers: Vec<DividerPlan>,
-    /// The eye / ⌘ / + at the title cell's right edge (G8); while `Some`, no bar or strip
-    /// draws an eye or ⌘.
+    /// The eye (Activity) / ⌘ (palette) / + (New Tab) at the title cell's right edge (G11);
+    /// while `Some`, no bar or strip draws an eye or ⌘.
     pub title_tools: Option<TitleTools>,
 }
 
@@ -251,7 +251,8 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         .filter(|_| !core.epoch_pending)
         .cloned();
     let focused_group = wt.as_ref().map_or(GroupId(1), |w| w.focused);
-    let title_tools = title_tools::plan(&frame, input.platform, hidden, changes_dot, focused_group);
+    let (activity, unseen) = (core.activity_mode(), core.activity_dot());
+    let title_tools = title_tools::plan(&frame, input.platform, hidden, activity, unseen);
     // The title cell's tools replace the bars' (and the strip's) eye and ⌘.
     let title_buttons = title_tools
         .is_none()

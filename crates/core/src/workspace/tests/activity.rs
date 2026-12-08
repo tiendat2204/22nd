@@ -248,3 +248,62 @@ fn highlight_keeps_its_place_when_its_row_goes() {
     tick_away(&mut r);
     assert_eq!(r.core.activity_highlight(), Some(b));
 }
+
+// G11: the title row's Activity eye and its unseen dot.
+
+/// Blocked in another worktree: unseen. Focusing it sees it, and it stays seen after the
+/// focus leaves; a new blocked status (after working) is unseen again.
+#[test]
+fn activity_dot_clears_once_seen_and_returns_on_a_new_status() {
+    let (mut r, a, _b) = two_worktrees();
+    assert!(r.core.activity_dot(), "a blocked pane nobody looked at");
+    r.select("/r/app");
+    assert_eq!(focused(&r).1, a);
+    assert!(!r.core.activity_dot(), "seen while focused");
+    r.select("/r/app-x");
+    assert!(!r.core.activity_dot(), "still seen after the focus left");
+    r.backend.set_report(a, report(ProgramState::Working, None));
+    tick_away(&mut r);
+    assert!(!r.core.activity_dot(), "working is not activity to see");
+    r.backend
+        .set_report(a, report(ProgramState::Blocked, Some("Again?")));
+    tick_away(&mut r);
+    assert!(r.core.activity_dot(), "a new block is unseen");
+}
+
+/// The Activity list shows every item: with it open nothing is unseen (Rex's eye has no
+/// dot over its own list), and what it showed stays seen after it closes.
+#[test]
+fn activity_dot_clears_while_the_list_shows() {
+    let (mut r, a, _b) = two_worktrees();
+    r.backend
+        .set_report(a, report(ProgramState::Error, Some("boom")));
+    tick_away(&mut r);
+    assert!(r.core.activity_dot());
+    r.core.toggle_activity();
+    assert!(!r.core.activity_dot(), "listed");
+    r.core.leave_activity();
+    assert!(!r.core.activity_dot(), "seen in the list");
+}
+
+/// A Done the focus has not reached is unseen; muted tabs never light the eye; without
+/// `Features::activity` there is no dot.
+#[test]
+fn activity_dot_counts_done_skips_muted_and_needs_the_feature() {
+    let (mut r, a, _b) = two_worktrees();
+    r.backend.set_report(a, report(ProgramState::Done, None));
+    tick_away(&mut r);
+    assert_eq!(r.core.pane_statuses[&a], PaneStatus::Done);
+    assert!(r.core.activity_dot(), "an unseen Done");
+    r.select("/r/app");
+    r.run(Command::MuteTab);
+    r.select("/r/app-x");
+    r.backend
+        .set_report(a, report(ProgramState::Blocked, Some("muted?")));
+    tick_away(&mut r);
+    assert!(!r.core.activity_dot(), "a muted tab's block");
+    r.select("/r/app");
+    r.run(Command::MuteTab);
+    r.core.set_features(crate::features::Features::NONE);
+    assert!(!r.core.activity_dot(), "no Activity, no dot");
+}

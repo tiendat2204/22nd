@@ -283,7 +283,7 @@ pub fn mac_hint(c: Chord) -> String {
 }
 
 /// The chords besides the primary one that the default table also accepts for `c` (the
-/// shifted symbols a layout may report instead, ⌘K for the launcher, and G5's ⌃Tab / ⌃⇧Tab
+/// shifted symbols a layout may report instead, ⌘K for the launcher, ⌘/ for the sidebar, and G5's ⌃Tab / ⌃⇧Tab
 /// for the next / previous tab, Rex's and every macOS tabbed app's; a terminal cannot tell
 /// ⌃Tab from Tab without a keyboard protocol, so the PTY loses nothing).
 pub fn default_alternatives(c: Command) -> Vec<Chord> {
@@ -305,6 +305,8 @@ pub fn default_alternatives(c: Command) -> Vec<Chord> {
         Command::SplitGroupDown => vec![(Key::Pipe, shift)],
         Command::TermFontBigger => vec![(Key::Plus, cmd()), (Key::Equals, shift)],
         Command::OpenLauncher => vec![(Key::K, cmd())],
+        // Rex (G16): ⌘/ toggles the sidebar; ⌘B stays its chord.
+        Command::ToggleSidebar => vec![(Key::Slash, cmd())],
         _ => Vec::new(),
     }
 }

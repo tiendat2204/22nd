@@ -183,34 +183,66 @@ pub fn bar_tools(
     tools
 }
 
-/// The sidebar title cell's tools, left to right: eye, ⌘, + (see `frame::title_tools_rects`).
-pub fn title_cell_tools(changes_dot: bool, p: Platform) -> [Tool; 3] {
+/// One button of the sidebar title cell's row (Rex, G11): what it runs, its glyph and size,
+/// tooltip, the blue dot and the "on" plate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TitleTool {
+    pub icon: Icon,
+    /// The glyph's font size (pt), chosen so the Lucide glyph's ink matches Rex's: the eye
+    /// about 17×11, ⌘ 12×12, `+` 10×10 (Lucide draws in a 24-unit box with a 2-unit stroke).
+    pub glyph: f32,
+    pub tip: String,
+    pub command: Command,
+    /// The accent dot at its top-right (the eye, with unseen activity).
+    pub dot: bool,
+    /// Shown as on: a round plate behind a full-strength glyph (the eye in Activity mode).
+    pub on: bool,
+}
+
+/// The sidebar title cell's tools, left to right (see `frame::title_tools_rects`), as Rex's:
+/// the eye toggles Activity (⌘.; `activity`: the mode is on, `unseen`: its dot), ⌘ opens the
+/// command palette (the full launcher), `+` runs New Tab. Changes is not here: ⌘⇧C and the
+/// palette reach it.
+pub fn title_cell_tools(activity: bool, unseen: bool, p: Platform) -> [TitleTool; 3] {
     let tip = |what: &str, c: Command| match hint(p, c) {
         "" => what.to_owned(),
         key => format!("{what} {key}"),
     };
     [
-        Tool {
+        TitleTool {
             icon: Icon::Eye,
-            tip: tip("Changes", Command::ToggleChanges),
-            action: TabAction::Changes,
-            dot: changes_dot,
+            glyph: TITLE_EYE_GLYPH,
+            tip: tip("Activity", Command::ToggleActivity),
+            command: Command::ToggleActivity,
+            dot: unseen,
+            on: activity,
         },
-        Tool {
+        TitleTool {
             icon: Icon::Command,
-            tip: tip("Open launcher", Command::OpenLauncher),
-            action: TabAction::Launcher,
+            glyph: TITLE_COMMAND_GLYPH,
+            tip: tip("Command Palette", Command::OpenLauncher),
+            command: Command::OpenLauncher,
             dot: false,
+            on: false,
         },
-        Tool {
+        TitleTool {
             icon: Icon::Plus,
-            // `+` opens the launcher (⌘T), it does not run `Command::NewTab`.
-            tip: NEW_TAB_TIP.to_owned(),
-            action: TabAction::New,
+            glyph: TITLE_PLUS_GLYPH,
+            tip: tip("New Tab", Command::NewTab),
+            command: Command::NewTab,
             dot: false,
+            on: false,
         },
     ]
 }
+
+/// Glyph sizes of the title row (Rex's ink over Lucide's 24-unit box: the eye's ink is
+/// about 21 units wide, ⌘'s 20, `+`'s 16, the panel's 20).
+pub const TITLE_EYE_GLYPH: f32 = 19.0;
+pub const TITLE_COMMAND_GLYPH: f32 = 14.0;
+pub const TITLE_PLUS_GLYPH: f32 = 15.0;
+/// The sidebar toggle's panel glyph (Rex's is about 15×12; Lucide's is square).
+pub const TITLE_TOGGLE_GLYPH: f32 = 16.0;
 
 /// The `+` as an entry of the `…` menu, when the bar is too narrow for both plates.
 pub fn new_tab_tool() -> Tool {
@@ -306,12 +338,35 @@ mod tests {
 
     #[test]
     fn tool_tips_name_shortcuts() {
-        let t = title_cell_tools(true, Platform::Mac);
-        let a: Vec<_> = t.iter().map(|t| t.action).collect();
-        assert_eq!(a, [TabAction::Changes, TabAction::Launcher, TabAction::New]);
+        let t = title_cell_tools(false, true, Platform::Mac);
+        let c: Vec<_> = t.iter().map(|t| t.command).collect();
+        assert_eq!(
+            c,
+            [
+                Command::ToggleActivity,
+                Command::OpenLauncher,
+                Command::NewTab
+            ]
+        );
+        let icons: Vec<_> = t.iter().map(|t| t.icon).collect();
+        assert_eq!(icons, [Icon::Eye, Icon::Command, Icon::Plus]);
         assert!(t[0].dot && !t[1].dot && !t[2].dot);
-        assert_eq!(t[0].tip, "Changes ⌘⇧C");
-        assert_eq!(t[1].tip, "Open launcher ⌘T");
-        assert_eq!(t[2].tip, NEW_TAB_TIP);
+        assert!(t.iter().all(|t| !t.on));
+        assert_eq!(t[0].tip, "Activity ⌘.");
+        assert_eq!(t[1].tip, "Command Palette ⌘T");
+        assert_eq!(t[2].tip, "New Tab");
+        let on = title_cell_tools(true, false, Platform::Mac);
+        assert!(on[0].on && !on[0].dot && !on[1].on && !on[2].on);
+    }
+
+    /// The glyphs' ink (Lucide: eye 21, ⌘ 20, + 16, panel 20 of 24 units) lands on Rex's
+    /// measured sizes within a point.
+    #[test]
+    fn title_glyphs_match_rex_ink() {
+        let ink = |units: f32, size: f32| units / 24.0 * size;
+        assert!((ink(21.0, TITLE_EYE_GLYPH) - 17.0).abs() <= 1.0);
+        assert!((ink(20.0, TITLE_COMMAND_GLYPH) - 12.0).abs() <= 1.0);
+        assert!((ink(16.0, TITLE_PLUS_GLYPH) - 10.0).abs() <= 1.0);
+        assert!((ink(20.0, TITLE_TOGGLE_GLYPH) - 13.5).abs() <= 1.5);
     }
 }

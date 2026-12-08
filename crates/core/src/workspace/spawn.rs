@@ -124,6 +124,11 @@ impl WorkspaceCore {
     /// A shell in `wt`; `typed` is a line to type once its prompt shows (an agent command)
     /// with the agent and account it starts.
     pub fn spawn_shell_typing(&mut self, wt: &Path, typed: Option<Typed>) -> Option<SessionId> {
+        self.spawn_shell_in(wt, wt, typed)
+    }
+
+    /// A shell of worktree `wt` (its tag) started in `cwd`.
+    fn spawn_shell_in(&mut self, wt: &Path, cwd: &Path, typed: Option<Typed>) -> Option<SessionId> {
         if self.epoch_pending {
             self.message = Some("waiting for the daemon".to_owned());
             return None;
@@ -131,7 +136,7 @@ impl WorkspaceCore {
         let source = self.accounts.source().clone();
         let feature_env = self.feature_env();
         let codex_env = self.codex_hook_env();
-        let cwd = wt.to_owned();
+        let cwd = cwd.to_owned();
         let tag = tag_of(wt);
         Some(self.spawn_session(tag.clone(), move |backend| {
             let mut command = source.spec(&cwd);
@@ -312,17 +317,47 @@ impl WorkspaceCore {
         None
     }
 
+    /// New Tab (⌘T's command, the title row's `+`): a shell at the end of the selected
+    /// worktree's focused group. With `Features::program_status` (Rex: a new tab inherits the
+    /// focused pane's directory) it starts in the focused pane's last OSC 7 directory while
+    /// that is an absolute path that still exists, else in the worktree, as before.
     pub fn new_tab(&mut self) {
-        self.open_shell_tab(None);
+        let cwd = self.focused_pane_cwd();
+        self.open_tab_in(cwd.as_deref(), None);
+    }
+
+    /// The focused pane's directory (`layout.pane_cwd`, with `Features::program_status`
+    /// only) while it is absolute and still a directory.
+    fn focused_pane_cwd(&self) -> Option<PathBuf> {
+        if !self.features.program_status {
+            return None;
+        }
+        let pane = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+            .and_then(|w| w.active_tab())?
+            .focused;
+        self.layout
+            .pane_cwd
+            .get(&pane.0)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .cloned()
     }
 
     /// A new tab in the focused group of the selected worktree: a plain shell, or one that
     /// then types `typed` (an agent command).
     pub fn open_shell_tab(&mut self, typed: Option<Typed>) {
+        self.open_tab_in(None, typed);
+    }
+
+    /// [`Self::open_shell_tab`] started in `cwd` (`None`: the worktree).
+    fn open_tab_in(&mut self, cwd: Option<&Path>, typed: Option<Typed>) {
         let Some(sel) = self.layout.selected.clone() else {
             return;
         };
-        let Some(id) = self.spawn_shell_typing(&sel, typed) else {
+        let Some(id) = self.spawn_shell_in(&sel, cwd.unwrap_or(&sel), typed) else {
             return;
         };
         let pane = self.layout.alloc_pane();

@@ -74,7 +74,6 @@ use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::panes::PaneId;
 use twenty2nd_core::workspace::WorkspaceCore;
 use twenty2nd_design::fonts::set_ui_text_size;
-use twenty2nd_design::icons::Icon;
 use twenty2nd_design::theme::t;
 use twenty2nd_design::Rgba;
 use twenty2nd_proto::paths::Paths;
@@ -1260,7 +1259,6 @@ impl Shell {
             PLACED_LIGHTS_ROOM,
         ));
         let tip = toggle_tooltip(self.platform, hidden);
-        rec.button("sidebar-toggle", toggle, Some(&tip));
         // Rex layout (G2): with the sidebar hidden the cell floats over the top-left pane
         // (no fill, no rules); with it shown the cell is the sidebar's top, with no rule under.
         let floating = layout.rex_frame && hidden;
@@ -1299,29 +1297,9 @@ impl Shell {
         for r in rules.into_iter().flatten() {
             out.push(place(r).bg(hsla(theme.rule)).into_any_element());
         }
-        // Rex adopt (G8): the eye / ⌘ / + plates at the cell's right edge.
+        // Rex (G11): the toggle, then the eye / ⌘ / + at the cell's right edge.
+        out.push(crate::title_tools::toggle(toggle, tip, act, rec));
         out.extend(crate::title_tools::render(layout, act, rec));
-        let act = act.clone();
-        let surface = hsla(theme.surface);
-        let tip_text: SharedString = tip.into();
-        out.push(
-            place(toggle)
-                .id("sidebar-toggle")
-                .debug_selector(|| "sidebar-toggle".to_owned())
-                .rounded(px(RADIUS_SM))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |s| s.bg(surface))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    act(Intent::Run(Command::ToggleSidebar), window, cx);
-                })
-                .tooltip(move |_, cx| self::tip(tip_text.clone(), cx))
-                .child(crate::kit::icon(Icon::PanelLeft, 15.0, hsla(theme.faint)))
-                .into_any_element(),
-        );
         div()
             .absolute()
             .size_full()
