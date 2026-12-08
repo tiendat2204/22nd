@@ -1081,6 +1081,37 @@ fn text_edit_keys_reach_the_focused_pty() {
     wait_written(&mut h, mark, now, b"\x05");
 }
 
+/// F1 (Mac hand check): Reload Keybindings run from its own bound chord, then the chord the
+/// reload just bound. The first ⌘← after the reload splits and no byte reaches a PTY. (On the
+/// Mac a covered window draws only when the next input arrives, so its screenshots lag one
+/// input. That lag made the first press look swallowed.)
+#[test]
+fn a_chord_bound_by_a_chord_run_reload_works_at_once() {
+    let mut h = Harness::new();
+    h.open_rig();
+    let file = h.paths().root.join("keybindings.json");
+    std::fs::write(
+        &file,
+        r#"[{ "command": "reload_keybindings", "keys": "cmd-shift-u" }]"#,
+    )
+    .unwrap();
+    h.command(Command::ReloadKeybindings);
+    h.settle();
+    std::fs::write(
+        &file,
+        r#"[{ "command": "reload_keybindings", "keys": "cmd-shift-u" },
+            { "command": "split_right", "keys": "cmd-left" }]"#,
+    )
+    .unwrap();
+    let mark = h.backend().calls().len();
+    // Both chords in one go: no settle between the reload and the press.
+    h.keys("cmd-shift-u cmd-left");
+    wait_sessions(&mut h, 2);
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 2, "the first ⌘← split");
+    assert_eq!(writes_since(&h, mark), vec![], "⌘← ran split_right only");
+}
+
 /// E6: Copy Debug Info (palette only) puts the report on the clipboard and says so in an Info
 /// notice; no PTY sees a byte.
 #[test]
