@@ -322,21 +322,24 @@ impl WorkspaceCore {
     }
 
     /// G11: the title row's Activity eye gets its dot: a pane of an unmuted tab is blocked,
-    /// in error or done, and that status has not been seen. A status is seen while its pane
-    /// has the focus (CHANGES not covering it) or while the Activity list shows (Rex's eye has
-    /// no dot over its own list); a new status is unseen again. Only with `Features::activity`.
+    /// in error or done, and that status has not been seen. A status is seen while the 22nd
+    /// window has the keyboard (the last `tick`'s `window_focused`; Codex #5) and its pane
+    /// has the focus (CHANGES not covering it) or the Activity list shows (Rex's eye has no
+    /// dot over its own list); a new status is unseen again. A window in the background sees
+    /// nothing. Only with `Features::activity`.
     pub fn activity_dot(&mut self) -> bool {
         if !self.features.activity {
             return false;
         }
+        let here = self.window_focused();
         let wants = |s: PaneStatus| {
             matches!(
                 s,
                 PaneStatus::Waiting | PaneStatus::Error | PaneStatus::Done
             )
         };
-        let listed = self.activity_mode() && !self.sidebar_hidden();
-        let focused = self.focused_session_now();
+        let listed = here && self.activity_mode() && !self.sidebar_hidden();
+        let focused = self.focused_session_now().filter(|_| here);
         let statuses = &self.pane_statuses;
         let seen = &mut self.program.attention_seen;
         seen.retain(|id, s| statuses.get(id) == Some(s));
