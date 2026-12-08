@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use twenty2nd_client::daemon::DaemonClient;
-use twenty2nd_client::{Backend, ConnectionState, SearchPoll, Wakeup};
+use twenty2nd_client::{Backend, ConnectionState, SearchPoll, TaggedError, Wakeup};
 use twenty2nd_proto::paths::Paths;
 use twenty2nd_proto::{
     SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
@@ -367,14 +367,15 @@ impl Backend for ScopedLink {
         self.link.inner.client().scoped(self.epoch).unpark(id)
     }
 
-    /// Only ids of this epoch: asked of a client on it, and refused once it moved meanwhile.
-    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+    /// Only ids of this epoch: asked of a client on it, and refused (`Other`) once it moved
+    /// meanwhile, also when that daemon said it cannot answer.
+    fn tagged_sessions(&self, tag: &str) -> Result<Vec<SessionId>, TaggedError> {
         let client = self.link.inner.client();
-        let ids = client.scoped(self.epoch).parked_sessions(tag)?;
+        let ids = client.scoped(self.epoch).tagged_sessions(tag);
         if !self.on_epoch(&client) || !Arc::ptr_eq(&client, &self.link.inner.client()) {
-            bail!("the daemon changed while listing parked sessions");
+            return Err(anyhow!("the daemon changed while listing sessions by tag").into());
         }
-        Ok(ids)
+        ids
     }
 
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
@@ -487,8 +488,8 @@ impl Backend for DaemonLink {
         self.inner.client().unpark(id)
     }
 
-    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
-        self.inner.client().parked_sessions(tag)
+    fn tagged_sessions(&self, tag: &str) -> Result<Vec<SessionId>, TaggedError> {
+        self.inner.client().tagged_sessions(tag)
     }
 
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {

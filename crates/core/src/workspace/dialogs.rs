@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use twenty2nd_client::workspace::DeleteExpect;
-use twenty2nd_client::{Backend, DeletePreview, Workspace, WorkspaceError};
+use twenty2nd_client::{Backend, DeletePreview, TaggedError, Workspace, WorkspaceError};
 use twenty2nd_proto::{AgentStatus, SessionId};
 
 use crate::workspace::layout::LayoutFile;
@@ -245,56 +245,69 @@ pub fn prepare_delete(
     Ok(ids)
 }
 
-/// Kill `layout_ids`, every live session tagged with `wt`, then every session tagged with `wt`
-/// that is parked for Undo Close (also by an app run that has quit since: `List` leaves those
-/// out, so they would keep running in the deleted directory until their TTL). Blocking (asks
-/// the backend): the UI runs it on a job thread, with the backend scoped to the epoch the ids
-/// belong to, so listing and kills are refused once another daemon lineage answers. If the
-/// list cannot be read or any kill fails (a session that is already gone does not count), the
-/// error is returned and the delete must not go ahead. Returns every session stopped.
+/// Kill `layout_ids`, every live session tagged with `wt`, then every other session the
+/// backend has with that tag (`tagged_sessions`: live, parked for Undo Close, also by an app
+/// run that has quit since, and being killed, in one answer), then ask once more: any session
+/// still tagged `wt` (one started or unparked by another client meanwhile) stops the delete.
+/// So `Ok` means the backend confirmed that none is left. Blocking (asks the backend): the UI
+/// runs it on a job thread, with the backend scoped to the epoch the ids belong to, so
+/// listing and kills are refused once another daemon lineage answers. If a list cannot be
+/// read or any kill fails (a session that is already gone does not count), the error is
+/// returned and the delete must not go ahead. Returns every session stopped.
 ///
-/// After the parked ones, the live list is read once more: a session another client unparked
-/// in between was in neither answer.
-///
-/// The parked ones are asked for only after the others are stopped: a daemon built before
-/// `ListParked` drops the connection on it, which must not fail those kills. When the backend
-/// cannot say (that daemon, or one that answers an error), the delete goes on as before
-/// without them.
+/// The tagged list is asked for only after the live ones are stopped: a daemon built before
+/// `ListTagged` drops the connection on it, which must not fail those kills. Only a backend
+/// confirmed not to have the query (`TaggedError::Unsupported`) goes on as before, with the
+/// live ones; any other failure (no answer in time, a drop) stops the delete.
 pub fn stop_worktree_sessions(
     backend: &dyn Backend,
     layout_ids: Vec<SessionId>,
     wt: &Path,
 ) -> Result<Vec<SessionId>, String> {
+    let tag = wt.to_string_lossy();
     let mut ids = with_tagged_sessions(backend, layout_ids, wt)?;
-    let mut failed = kill_each(backend, &ids);
-    if failed.is_empty() {
-        match backend.parked_sessions(&wt.to_string_lossy()) {
-            Ok(parked) => {
-                let parked: Vec<SessionId> =
-                    parked.into_iter().filter(|id| !ids.contains(id)).collect();
-                failed = kill_each(backend, &parked);
-                ids.extend(parked);
-                // One another client unparked between `List` and `ListParked` was in neither
-                // answer: list once more and stop the newcomers too.
-                if failed.is_empty() {
-                    let known = ids.len();
-                    ids = with_tagged_sessions(backend, ids, wt)?;
-                    failed = kill_each(backend, &ids[known..]);
-                }
-            }
-            Err(e) => eprintln!(
-                "22nd: could not list parked sessions of {}; deleting without them: {e:#}",
+    all_stopped(kill_each(backend, &ids))?;
+    let tagged = match backend.tagged_sessions(&tag) {
+        Ok(tagged) => tagged,
+        Err(TaggedError::Unsupported) => {
+            eprintln!(
+                "22nd: the daemon cannot list sessions by tag; deleting {} with the live ones",
                 wt.display()
-            ),
+            );
+            return Ok(ids);
         }
+        Err(TaggedError::Other(e)) => return Err(cannot_check(e)),
+    };
+    let more: Vec<SessionId> = tagged.into_iter().filter(|id| !ids.contains(id)).collect();
+    all_stopped(kill_each(backend, &more))?;
+    ids.extend(more);
+    // One started or unparked by another client after that answer: stop rather than delete.
+    match backend.tagged_sessions(&tag) {
+        Ok(left) if left.is_empty() => Ok(ids),
+        Ok(left) => Err(format!(
+            "A terminal was opened in this worktree while it was being deleted; nothing was \
+             deleted. Try again. (sessions {left:?})"
+        )),
+        Err(TaggedError::Unsupported) => Err(cannot_check("the daemon changed")),
+        Err(TaggedError::Other(e)) => Err(cannot_check(e)),
     }
-    if !failed.is_empty() {
-        return Err(format!(
-            "Could not stop every terminal; nothing was deleted. {}",
-            failed.join("; ")
-        ));
+}
+
+fn cannot_check(e: impl std::fmt::Display) -> String {
+    format!(
+        "Could not check the terminals kept for Undo Close; nothing was deleted. Try again. ({e:#})"
+    )
+}
+
+/// `Err` naming every kill that failed.
+fn all_stopped(failed: Vec<String>) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
     }
-    Ok(ids)
+    Err(format!(
+        "Could not stop every terminal; nothing was deleted. {}",
+        failed.join("; ")
+    ))
 }
 
 /// Kill each of `ids`; the failures (a session already gone is not one), described.
@@ -446,7 +459,7 @@ mod tests {
     use twenty2nd_client::{
         BranchSource, MemoryWorkspace, Repo, RepoKind, Worktree, WorktreeStatus,
     };
-    use twenty2nd_proto::{AgentKind, AgentState, SpawnSpec};
+    use twenty2nd_proto::{AgentKind, AgentState, SessionInfo, SpawnSpec};
     use twenty2nd_term::Size;
 
     fn preview(branch: Option<&str>, dirty: u32, unpushed: u32) -> DeletePreview {
@@ -860,26 +873,30 @@ mod tests {
             assert!(kill_at < delete_at, "kill {id} after delete");
         }
         assert!(at(&Call::Kill(elsewhere)).is_none());
-        assert_eq!(*lock(&backend.parked_asked), vec!["/r/app-x".to_owned()]);
+        // Asked once for the sessions, once more to confirm none is left.
+        assert_eq!(*lock(&backend.tagged_asked), vec!["/r/app-x".to_owned(); 2]);
     }
 
-    /// Another client unparks a session of the worktree between `List` (it was parked, so not
-    /// listed) and `ListParked` (it is live again, so not parked): the second `List` after
-    /// `ListParked` finds it, and it is stopped before git deletes.
+    /// A session of the worktree appears after the tagged answer (another client starts or
+    /// unparks it while the others are being killed): the confirming ask finds it, and the
+    /// delete stops before git runs.
     #[test]
-    fn delete_stops_a_session_unparked_between_the_lists() {
+    fn delete_aborts_when_a_session_appears_after_the_kills() {
         let log = CallLog::default();
         let backend = FakeBackend::with_log(Arc::clone(&log));
         let ws = two_worktrees(&log);
         let size = Size { cols: 80, rows: 24 };
         let live = backend.spawn(spec("/r/app-x"), size).unwrap();
-        let moving = backend.spawn(spec("/r/app-x"), size).unwrap();
-        backend
-            .park(moving, std::time::Duration::from_secs(600))
-            .unwrap();
-        lock(&backend.unpark_on_list_parked).push(moving);
+        lock(&backend.appear_after_tagged).push(SessionInfo {
+            id: 99,
+            tag: "/r/app-x".into(),
+            title: None,
+            size,
+            exit: None,
+            status: Default::default(),
+        });
         let mut layout = LayoutFile::default();
-        delete_worktree_flow(
+        let err = delete_worktree_flow(
             &backend,
             &ws,
             &mut layout,
@@ -887,14 +904,52 @@ mod tests {
             Path::new("/r/app-x"),
             &expect_x(),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err.to_string().contains("nothing was deleted"), "{err}");
         let calls = lock(&log).clone();
-        let at = |c: &Call| calls.iter().position(|x| x == c);
-        let delete_at = at(&Call::Other("delete_worktree /r/app-x".into())).expect("deleted");
-        for id in [live, moving] {
-            let kill_at = at(&Call::Kill(id)).unwrap_or_else(|| panic!("{id} not killed"));
-            assert!(kill_at < delete_at, "kill {id} after delete");
-        }
+        assert!(calls.contains(&Call::Kill(live)));
+        assert!(
+            !calls.iter().any(|c| matches!(c, Call::Other(_))),
+            "git ran"
+        );
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+    }
+
+    /// The daemon does not answer the tagged list in time (or the connection drops and is
+    /// not confirmed as an older daemon): a parked terminal may still run there, so nothing
+    /// is deleted and git never runs.
+    #[test]
+    fn delete_aborts_when_the_tagged_list_times_out() {
+        let log = CallLog::default();
+        let backend = FakeBackend::with_log(Arc::clone(&log));
+        let ws = two_worktrees(&log);
+        let parked = backend
+            .spawn(spec("/r/app-x"), Size { cols: 80, rows: 24 })
+            .unwrap();
+        backend
+            .park(parked, std::time::Duration::from_secs(600))
+            .unwrap();
+        *lock(&backend.tagged_timeout) = true;
+        let mut layout = LayoutFile::default();
+        let err = delete_worktree_flow(
+            &backend,
+            &ws,
+            &mut layout,
+            Path::new("/r/app"),
+            Path::new("/r/app-x"),
+            &expect_x(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Could not check the terminals kept for Undo Close; nothing was deleted"),
+            "{err}"
+        );
+        assert!(
+            !lock(&log).iter().any(|c| matches!(c, Call::Other(_))),
+            "git ran"
+        );
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 
     /// A parked session that cannot be stopped keeps the worktree: git never runs.
@@ -927,10 +982,10 @@ mod tests {
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 
-    /// An older daemon cannot list parked sessions (it drops the connection on `ListParked`,
-    /// or answers an error): the delete goes on as before, with the sessions it knows.
+    /// A daemon confirmed older than `ListTagged` (`Unsupported`): the delete goes on as
+    /// before, with the live sessions it lists.
     #[test]
-    fn delete_goes_on_when_parked_cannot_be_listed() {
+    fn delete_goes_on_when_the_tagged_list_is_unsupported() {
         let log = CallLog::default();
         let backend = FakeBackend::with_log(Arc::clone(&log));
         let ws = two_worktrees(&log);
@@ -940,7 +995,7 @@ mod tests {
         backend
             .park(parked, std::time::Duration::from_secs(600))
             .unwrap();
-        *lock(&backend.fail_list_parked) = true;
+        *lock(&backend.tagged_unsupported) = true;
         let mut layout = LayoutFile::default();
         let ids = prepare_delete(&backend, &mut layout, Path::new("/r/app-x")).unwrap();
         assert_eq!(ids, vec![live]);

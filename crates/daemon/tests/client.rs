@@ -512,16 +512,21 @@ fn kill_ack_waits_for_a_hup_ignoring_child() {
 }
 
 /// A worktree deleted after the app that parked its pane quit (and a new one started within
-/// the park's TTL): the new app asks the daemon for that worktree's parked sessions (`List`
-/// leaves them out), kills them, and the process is gone. Another worktree's parked session
-/// is neither listed nor killed.
+/// the park's TTL), through the real delete step (`stop_worktree_sessions`) on a real daemon.
+/// One `ListTagged` answer holds the worktree's live session, the one parked by the quit app
+/// and one another client is killing (it ignores SIGHUP, so its kill takes the grace period);
+/// every one of them is stopped, the confirming ask finds none, and each process is gone.
+/// Another worktree's parked session is neither listed nor killed.
 #[test]
-fn parked_session_of_a_quit_app_is_listed_by_tag_and_killed() {
+fn worktree_delete_stops_live_parked_and_exiting_sessions_of_a_quit_app() {
     let (dir, paths) = temp_home();
     let daemons = DaemonPids::default();
-    let tagged = |tag: &str, file: &Path| SpawnSpec {
+    let tagged = |tag: &str, file: &Path, trap: &str| SpawnSpec {
         tag: tag.into(),
-        ..sh(&format!("echo $$ > '{}'; exec sleep 1000", file.display()))
+        ..sh(&format!(
+            "{trap}echo $$ > '{}'; while :; do sleep 0.05; done",
+            file.display()
+        ))
     };
     let read_pid = |f: &Path| -> u32 {
         wait_until("pid file", TIMEOUT, || {
@@ -529,28 +534,62 @@ fn parked_session_of_a_quit_app_is_listed_by_tag_and_killed() {
         });
         std::fs::read_to_string(f).unwrap().trim().parse().unwrap()
     };
-    let (fx, fy) = (dir.path().join("x"), dir.path().join("y"));
+    let file = |name: &str| dir.path().join(name);
     let first = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
     daemons.add(first.daemon_pid());
-    let x = first.spawn(tagged("/r/app-x", &fx), SIZE).unwrap();
-    let y = first.spawn(tagged("/r/app-y", &fy), SIZE).unwrap();
-    let (px, py) = (read_pid(&fx), read_pid(&fy));
-    first.park(x, Duration::from_secs(600)).expect("park x");
+    let parked = first
+        .spawn(tagged("/r/app-x", &file("p"), ""), SIZE)
+        .unwrap();
+    let y = first
+        .spawn(tagged("/r/app-y", &file("y"), ""), SIZE)
+        .unwrap();
+    let (pp, py) = (read_pid(&file("p")), read_pid(&file("y")));
+    first.park(parked, Duration::from_secs(600)).expect("park");
     first.park(y, Duration::from_secs(600)).expect("park y");
     // The app quits; its undo stack goes with it.
     drop(first);
 
     let second = DaemonClient::connect(&paths).expect("connect");
-    assert!(
-        second.sessions().unwrap().is_empty(),
-        "parked are not listed"
+    let live = second
+        .spawn(tagged("/r/app-x", &file("l"), ""), SIZE)
+        .unwrap();
+    let exiting = second
+        .spawn(tagged("/r/app-x", &file("e"), "trap '' HUP; "), SIZE)
+        .unwrap();
+    let (pl, pe) = (read_pid(&file("l")), read_pid(&file("e")));
+    assert_eq!(
+        second.sessions().unwrap().len(),
+        2,
+        "parked sessions are not listed"
     );
-    assert_eq!(second.parked_sessions("/r/app-x").unwrap(), vec![x]);
-    assert_eq!(second.parked_sessions("/r/app-y").unwrap(), vec![y]);
-    assert!(second.parked_sessions("/r/app").unwrap().is_empty());
-    second.kill(x).expect("kill parked x");
-    assert!(!pid_alive(px), "the parked process outlived the kill");
-    assert!(second.parked_sessions("/r/app-x").unwrap().is_empty());
+    std::thread::scope(|s| {
+        // Another client kills one; its kill runs the grace period.
+        let killer = s.spawn(|| {
+            let third = DaemonClient::connect(&paths).expect("connect");
+            third.kill(exiting)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            second.tagged_sessions("/r/app-x").unwrap(),
+            vec![parked, live, exiting],
+            "live, parked and exiting in one answer"
+        );
+        assert_eq!(second.tagged_sessions("/r/app-y").unwrap(), vec![y]);
+        assert!(second.tagged_sessions("/r/app").unwrap().is_empty());
+        let mut stopped = twenty2nd_core::workspace::dialogs::stop_worktree_sessions(
+            &second,
+            Vec::new(),
+            Path::new("/r/app-x"),
+        )
+        .expect("every session stopped");
+        stopped.sort_unstable();
+        assert_eq!(stopped, vec![parked, live, exiting]);
+        killer.join().unwrap().expect("the other client's kill");
+    });
+    for (what, pid) in [("parked", pp), ("live", pl), ("exiting", pe)] {
+        assert!(!pid_alive(pid), "the {what} process outlived the delete");
+    }
+    assert!(second.tagged_sessions("/r/app-x").unwrap().is_empty());
     assert!(
         pid_alive(py),
         "another worktree's parked session was touched"

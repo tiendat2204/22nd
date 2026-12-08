@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use twenty2nd_client::{Backend, ConnectionState, Wakeup};
+use twenty2nd_client::{Backend, ConnectionState, TaggedError, Wakeup};
 use twenty2nd_proto::{
     SessionDetail, SessionId, SessionInfo, SessionReport, SpawnSpec, TermNotice,
 };
@@ -69,13 +69,17 @@ pub struct FakeBackend {
     pub refuse_park: Mutex<std::collections::BTreeSet<SessionId>>,
     /// Parked sessions: hidden from `sessions`, until unparked.
     pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
-    /// When set, `parked_sessions` fails, as from a daemon built before `ListParked`.
-    pub fail_list_parked: Mutex<bool>,
-    /// Every `parked_sessions` tag asked, in order.
-    pub parked_asked: Mutex<Vec<String>>,
-    /// Unparked (as by another client) the moment `parked_sessions` is asked, before it
-    /// answers.
-    pub unpark_on_list_parked: Mutex<Vec<SessionId>>,
+    /// When set, `tagged_sessions` is `Unsupported`, as from a daemon built before
+    /// `ListTagged`.
+    pub tagged_unsupported: Mutex<bool>,
+    /// When set, `tagged_sessions` fails with `Other`, as when the daemon does not answer in
+    /// time.
+    pub tagged_timeout: Mutex<bool>,
+    /// Every `tagged_sessions` tag asked, in order.
+    pub tagged_asked: Mutex<Vec<String>>,
+    /// Sessions that appear (as started or unparked by another client) right after the next
+    /// `tagged_sessions` answer is taken, so they are not in it.
+    pub appear_after_tagged: Mutex<Vec<SessionInfo>>,
     /// What `jump_prompt` answers.
     pub jump_moves: Mutex<bool>,
     /// A spawn whose cwd is one of these fails (a directory that cannot be entered).
@@ -311,21 +315,25 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+    /// As the daemon: live and parked sessions with that tag, in one answer.
+    fn tagged_sessions(&self, tag: &str) -> Result<Vec<SessionId>, TaggedError> {
         self.stall();
-        lock(&self.parked_asked).push(tag.to_owned());
-        for id in std::mem::take(&mut *lock(&self.unpark_on_list_parked)) {
-            lock(&self.parked).remove(&id);
+        lock(&self.tagged_asked).push(tag.to_owned());
+        if *lock(&self.tagged_unsupported) {
+            return Err(TaggedError::Unsupported);
         }
-        if *lock(&self.fail_list_parked) {
-            anyhow::bail!("daemon connection lost");
+        if *lock(&self.tagged_timeout) {
+            return Err(anyhow::anyhow!("daemon did not answer within 5 s").into());
         }
-        let infos = lock(&self.infos);
-        Ok(lock(&self.parked)
-            .iter()
-            .copied()
-            .filter(|id| infos.get(id).is_some_and(|i| i.tag == tag))
-            .collect())
+        let ids = lock(&self.infos)
+            .values()
+            .filter(|i| i.tag == tag)
+            .map(|i| i.id)
+            .collect();
+        for info in std::mem::take(&mut *lock(&self.appear_after_tagged)) {
+            self.add_session(info);
+        }
+        Ok(ids)
     }
 
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
@@ -453,9 +461,9 @@ impl Backend for ScopedFake {
         self.inner.unpark(id)
     }
 
-    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+    fn tagged_sessions(&self, tag: &str) -> Result<Vec<SessionId>, TaggedError> {
         self.check()?;
-        let out = self.inner.parked_sessions(tag)?;
+        let out = self.inner.tagged_sessions(tag)?;
         self.check()?;
         Ok(out)
     }

@@ -808,7 +808,7 @@ fn kill_of_parked_session_is_answered() {
     );
 }
 
-/// `ListParked` on the wire: one client parks and goes away (an app that quit); a second
+/// `ListTagged` on the wire: one client parks and goes away (an app that quit); a second
 /// asks by tag, gets only that tag's parked ids (`List` shows none), kills them, and the
 /// process is gone.
 #[test]
@@ -838,12 +838,12 @@ fn parked_sessions_listed_by_tag_for_another_client() {
     assert!(b.list().is_empty(), "parked sessions are not listed");
     let ask = |c: &mut Client, tag: &str| {
         let req = c.req();
-        c.send(ClientMsg::ListParked {
+        c.send(ClientMsg::ListTagged {
             req,
             tag: tag.into(),
         });
-        c.wait_for("ParkedList", |m| match m {
-            DaemonMsg::ParkedList { req: r, sessions } if *r == req => Some(sessions.clone()),
+        c.wait_for("TaggedList", |m| match m {
+            DaemonMsg::TaggedList { req: r, ids } if *r == req => Some(ids.clone()),
             DaemonMsg::Error {
                 req: Some(r),
                 message,

@@ -555,7 +555,7 @@ fn worktree_delete_stops_sessions_an_earlier_run_parked() {
             !kills.contains(&other),
             "another worktree's parked session was killed"
         );
-        assert!(lock(&r.backend.parked_asked)
+        assert!(lock(&r.backend.tagged_asked)
             .iter()
             .all(|t| t == "/r/app-x"));
         assert_eq!(
@@ -566,17 +566,17 @@ fn worktree_delete_stops_sessions_an_earlier_run_parked() {
     }
 }
 
-/// A daemon that cannot list parked sessions (built before `ListParked`: it drops the
-/// connection, or answers an error) does not hold the delete up: it goes on as before,
-/// stopping the sessions it knows.
+/// A daemon confirmed older than `ListTagged` (the same daemon dropped it twice, or it
+/// answered `UNKNOWN_REQUEST`) does not hold the delete up: it goes on as before, stopping
+/// the live sessions it lists.
 #[test]
-fn worktree_delete_goes_on_when_parked_cannot_be_listed() {
+fn worktree_delete_goes_on_when_the_tagged_list_is_unsupported() {
     let mut r = rig();
     r.select("/r/app-x");
     let live = r.all_sessions();
     assert!(!live.is_empty());
     let parked = parked_by_an_earlier_run(&r);
-    *lock(&r.backend.fail_list_parked) = true;
+    *lock(&r.backend.tagged_unsupported) = true;
     delete_app_x(&mut r);
     assert!(r.core.dialog.is_none(), "the delete finished");
     assert!(!app_x_exists(&r));
@@ -584,7 +584,33 @@ fn worktree_delete_goes_on_when_parked_cannot_be_listed() {
         assert!(r.kills().contains(&id));
     }
     assert!(!r.kills().contains(&parked), "unknown, as today");
-    assert_eq!(*lock(&r.backend.parked_asked), vec!["/r/app-x".to_owned()]);
+    assert_eq!(*lock(&r.backend.tagged_asked), vec!["/r/app-x".to_owned()]);
+}
+
+/// The tagged list is not answered (a timeout, or a drop not confirmed as an older daemon):
+/// the delete stops with an error, the worktree stays, and the parked session is not
+/// forgotten about; once the daemon answers, the delete stops it and goes ahead.
+#[test]
+fn worktree_delete_stops_when_the_sessions_cannot_be_checked() {
+    let mut r = rig();
+    r.select("/r/app-x");
+    let parked = parked_by_an_earlier_run(&r);
+    *lock(&r.backend.tagged_timeout) = true;
+    delete_app_x(&mut r);
+    assert!(
+        matches!(&r.core.dialog, Some(Dialog::Delete { error: Some(e), .. })
+            if e.contains("Could not check the terminals kept for Undo Close; nothing was deleted")),
+        "{:?}",
+        r.core.dialog.is_some()
+    );
+    assert!(app_x_exists(&r), "git ran without knowing every session");
+    r.core.dialog = None;
+
+    *lock(&r.backend.tagged_timeout) = false;
+    delete_app_x(&mut r);
+    assert!(r.core.dialog.is_none(), "the delete finished");
+    assert!(!app_x_exists(&r));
+    assert!(r.kills().contains(&parked));
 }
 
 #[test]

@@ -399,9 +399,9 @@ fn handle(
             )));
             None
         }
-        ClientMsg::ListParked { req, tag } => Some(DaemonMsg::ParkedList {
+        ClientMsg::ListTagged { req, tag } => Some(DaemonMsg::TaggedList {
             req,
-            sessions: registry.parked_with_tag(&tag),
+            ids: registry.tagged(&tag),
         }),
         // No answer, not even for an unknown session: the new screen follows if it moved.
         ClientMsg::JumpPrompt { session, dir } => {

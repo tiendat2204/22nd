@@ -136,7 +136,7 @@ fn client_msgs() -> Vec<ClientMsg> {
             token: HookToken::from_bytes([0xa5; 16]),
             report: HookReportBody::new("state=working:app=claude").unwrap(),
         },
-        ClientMsg::ListParked {
+        ClientMsg::ListTagged {
             req: 7,
             tag: "/w".into(),
         },
@@ -223,13 +223,13 @@ fn daemon_msgs() -> Vec<DaemonMsg> {
             session: 9,
             resume: None,
         },
-        DaemonMsg::ParkedList {
+        DaemonMsg::TaggedList {
             req: 7,
-            sessions: vec![1, 9],
+            ids: vec![1, 9],
         },
-        DaemonMsg::ParkedList {
+        DaemonMsg::TaggedList {
             req: 8,
-            sessions: Vec::new(),
+            ids: Vec::new(),
         },
     ]
 }
@@ -519,19 +519,19 @@ fn wire_layout_is_pinned() {
         }),
         vec![16, 0xac, 0x02, 0]
     );
-    // Appended in 7 (parked sessions of a deleted worktree): ClientMsg variant 18 (req, then
+    // Appended in 7 (every session of a worktree being deleted): ClientMsg variant 18 (req, then
     // the tag as a postcard string) and DaemonMsg variant 17 (req, then the ids as varints).
     assert_eq!(
-        payload(&ClientMsg::ListParked {
+        payload(&ClientMsg::ListTagged {
             req: 7,
             tag: "/w".into(),
         }),
         vec![18, 7, 2, b'/', b'w']
     );
     assert_eq!(
-        payload(&DaemonMsg::ParkedList {
+        payload(&DaemonMsg::TaggedList {
             req: 7,
-            sessions: vec![1, 300],
+            ids: vec![1, 300],
         }),
         vec![17, 7, 2, 1, 0xac, 0x02]
     );
@@ -853,7 +853,7 @@ fn new_variants_are_appended() {
         16
     );
     assert_eq!(
-        index(payload(&ClientMsg::ListParked {
+        index(payload(&ClientMsg::ListTagged {
             req: 1,
             tag: String::new()
         })),
@@ -862,9 +862,9 @@ fn new_variants_are_appended() {
     // The last known variant: `CLIENT_MSG_VARIANTS` follows it.
     assert_eq!(twenty2nd_proto::CLIENT_MSG_VARIANTS, 19);
     assert_eq!(
-        index(payload(&DaemonMsg::ParkedList {
+        index(payload(&DaemonMsg::TaggedList {
             req: 1,
-            sessions: Vec::new()
+            ids: Vec::new()
         })),
         17
     );
@@ -989,7 +989,7 @@ fn appended_client_msgs_carry_req_first() {
             ClientMsg::Unpark { req, .. } => (15, Some(*req)),
             ClientMsg::JumpPrompt { .. } => (16, None),
             ClientMsg::HookReport { .. } => (17, None),
-            ClientMsg::ListParked { req, .. } => (18, Some(*req)),
+            ClientMsg::ListTagged { req, .. } => (18, Some(*req)),
         }
     };
     let mut msgs = client_msgs();
@@ -1003,7 +1003,7 @@ fn appended_client_msgs_carry_req_first() {
         query: "q".into(),
         case_sensitive: true,
     });
-    msgs.push(ClientMsg::ListParked {
+    msgs.push(ClientMsg::ListTagged {
         req: 70_000,
         tag: "/r/x".into(),
     });
@@ -1048,7 +1048,7 @@ fn unknown_request_id_only_for_appended_variants() {
         None
     );
     // Every variant this build has is known.
-    let last = payload(&ClientMsg::ListParked {
+    let last = payload(&ClientMsg::ListTagged {
         req: 9,
         tag: "/w".into(),
     });
