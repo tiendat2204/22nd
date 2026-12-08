@@ -118,6 +118,12 @@ impl WorkspaceCore {
     /// A new tab group with a fresh shell on `side` of the focused group (⌘\, ⌘⇧\, the
     /// bar's split plates).
     pub fn split_group(&mut self, side: Side) {
+        // Rex tabs in the sidebar layout (G20): one tab list per worktree, so the group
+        // splits split the focused pane instead.
+        if self.rex_flat() {
+            let (dir, _) = side.split();
+            return self.split(dir);
+        }
         let area = self.cache.groups_area;
         let position = self.prefs.tab_bar_position;
         let Some(sel) = self.layout.selected.clone() else {
@@ -617,6 +623,8 @@ impl WorkspaceCore {
     pub fn drop_tab(&mut self, drag: &TabDrag, target: Drop) {
         let area = self.cache.groups_area;
         let position = self.prefs.tab_bar_position;
+        // Rex tabs in the sidebar layout (G20): a drop never makes a group.
+        let flat = self.rex_flat();
         let Some(wt) = self.selected_tabs_mut() else {
             return;
         };
@@ -627,6 +635,7 @@ impl WorkspaceCore {
             Drop::Insert { group, slot } => wt.move_tab(from, index, group, slot),
             Drop::Join { group } if group == from => false,
             Drop::Join { group } => wt.move_tab(from, index, group, usize::MAX),
+            Drop::Split { .. } if flat => false,
             Drop::Split { group, side } => wt
                 .move_tab_to_new_group(from, index, group, side, area, min_group(position))
                 .is_some(),

@@ -41,12 +41,16 @@ fn group_ids(h: &mut Harness) -> Vec<GroupId> {
     h.groups().into_iter().map(|(g, _)| g).collect()
 }
 
-/// Two groups side by side (the second focused).
+/// Two groups side by side (the second focused). In the sidebar layout (Left, Right) a
+/// worktree has one tab list (Rex tabs, G20): ⌘\ splits the pane instead, so the two
+/// shells sit side by side in one group.
 fn two_groups(h: &mut Harness) {
     h.open_rig();
     h.command(Command::SplitGroupRight);
     wait_sessions(h, 2);
-    assert_eq!(h.groups().len(), 2);
+    let left = h.core(|c| c.rex_flat());
+    assert_eq!(h.groups().len(), if left { 1 } else { 2 });
+    assert_eq!(h.frame().panes.len(), 2);
 }
 
 #[test]
@@ -756,10 +760,6 @@ fn title_tools_at_sidebar_right_edge() {
 fn bar_loses_eye_and_launcher_when_title_has_them() {
     let mut h = Harness::with_bars();
     two_groups(&mut h);
-    // Left draws no bars (Rex UI G1): its title cell still has the tools.
-    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
-    assert!(h.frame().button(TITLE_TOOLS[0]).is_some());
-    assert!(h.layout().groups.iter().all(|g| g.bar.is_none()));
     for p in [TabBarPosition::Above, TabBarPosition::Below] {
         h.set_settings(|s| s.tab_bar_position = p);
         assert!(h.frame().button(TITLE_TOOLS[0]).is_some(), "{p:?}");
@@ -788,6 +788,11 @@ fn bar_loses_eye_and_launcher_when_title_has_them() {
             .button(&format!("bar-tool-{}-close-group", g.0))
             .is_some());
     }
+    // Left draws no bars (Rex UI G1): its title cell still has the tools. Last, since Left
+    // flattens the groups (Rex tabs, G20).
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    assert!(h.frame().button(TITLE_TOOLS[0]).is_some());
+    assert!(h.layout().groups.iter().all(|g| g.bar.is_none()));
 }
 
 #[test]

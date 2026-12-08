@@ -12,6 +12,7 @@ mod labels;
 mod models;
 mod program;
 mod quick;
+mod rex_tabs;
 mod rig;
 mod sessions;
 mod undo_close;

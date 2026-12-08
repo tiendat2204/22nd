@@ -236,7 +236,8 @@ fn an_outside_click_and_a_dialog_close_it() {
 
 #[test]
 fn typing_filters_tabs_worktrees_and_commands_across_worktrees() {
-    let mut h = rig();
+    // Groups: Above (Left keeps one tab list, Rex tabs G20).
+    let mut h = bars_rig();
     // A Claude tab in the other worktree.
     select(&mut h, "/r/app-x");
     let session = focused_session(&mut h);
@@ -309,7 +310,8 @@ fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
 
 #[test]
 fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
-    let mut h = rig();
+    // Groups: Above (Left keeps one tab list, Rex tabs G20).
+    let mut h = bars_rig();
     h.keys("cmd-k");
     // The query and Enter in one go, before anything is drawn: Enter acts on the rows
     // ranked for "split group", not on the empty query's Terminal row.
@@ -343,7 +345,8 @@ fn only_installed_tools_are_offered() {
 
 #[test]
 fn picking_a_tab_or_worktree_focuses_it() {
-    let mut h = rig();
+    // Groups: Above (Left keeps one tab list, Rex tabs G20).
+    let mut h = bars_rig();
     // /r/app-x: two groups; the right one's tab is called `zeta`.
     select(&mut h, "/r/app-x");
     split_group(&mut h);

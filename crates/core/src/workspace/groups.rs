@@ -682,6 +682,33 @@ impl WorktreeTabs {
         self.focused = ids[(i + by).rem_euclid(n) as usize];
     }
 
+    /// Rex tabs (G20, §11.3): one tab list. The groups' tabs, in reading order (left to
+    /// right, top to bottom), become the first group's; the focused group's active tab stays
+    /// active and every tab keeps its pane splits, labels and focus. The group split ratios
+    /// go. False (nothing changed) when there is one group already, so it is idempotent.
+    pub fn flatten(&mut self) -> bool {
+        if self.group_count() < 2 {
+            return false;
+        }
+        let focused = self.focused;
+        let mut tabs = Vec::new();
+        let mut active = 0;
+        let mut id = None;
+        for g in self.groups_mut() {
+            id.get_or_insert(g.id);
+            if g.id == focused {
+                active = tabs.len() + g.active;
+            }
+            tabs.append(&mut g.tabs);
+        }
+        let id = id.expect("two groups or more");
+        let mut g = Group { id, active, tabs };
+        g.clamp_active();
+        self.groups = GroupNode::Group(g);
+        self.focused = id;
+        true
+    }
+
     /// Make tab `i` of the focused group active; false when there is no such tab.
     pub fn select_tab(&mut self, i: usize) -> bool {
         let g = self.focused_group_mut();
@@ -972,6 +999,50 @@ mod tests {
         });
         let wt: WorktreeTabs = serde_json::from_value(v1).unwrap();
         assert_eq!(wt, WorktreeTabs::single(vec![tab(1), tab(2)], 1));
+    }
+
+    /// G20: flattening concatenates the groups' tabs in reading order into the first group,
+    /// keeps the focused group's active tab active and each tab's pane tree; a second run
+    /// changes nothing.
+    #[test]
+    fn flatten_keeps_order_active_tab_and_pane_trees() {
+        let mut wt = two();
+        // Group 2 (focused) gets a second tab, active, holding a split.
+        let mut split = tab(5);
+        assert!(split.split(Dir::Down, PaneId(6), 60, area(), MIN));
+        wt.open_tab(split.clone());
+        // A third group under group 1: reading order is 1, 3 (below it), then 2 (right).
+        wt.split_group(GroupId(1), Side::Bottom, tab(7), area(), MIN)
+            .unwrap();
+        wt.focused = GroupId(2);
+        assert_eq!(shape(&wt), vec![vec![10, 20, 30], vec![70], vec![40, 50]]);
+        assert!(wt.flatten());
+        assert_eq!(wt.group_count(), 1);
+        assert_eq!(shape(&wt), vec![vec![10, 20, 30, 70, 40, 50]]);
+        assert_eq!(wt.focused, GroupId(1));
+        assert_eq!(
+            wt.active_tab(),
+            Some(&split),
+            "the active tab, splits and all"
+        );
+        let before = wt.clone();
+        assert!(!wt.flatten(), "idempotent");
+        assert_eq!(wt, before);
+        // One group: nothing to do.
+        let mut one = WorktreeTabs::single(vec![tab(1)], 0);
+        assert!(!one.flatten());
+    }
+
+    /// G20: a focused group that is not the first keeps its active tab at its new index.
+    #[test]
+    fn flatten_maps_the_focused_groups_active_index() {
+        let mut wt = two();
+        wt.focused = GroupId(1);
+        assert!(wt.flatten());
+        assert_eq!(wt.focused_group().active, 1, "group 1's active tab 2");
+        let mut wt = two();
+        assert!(wt.flatten());
+        assert_eq!(wt.focused_group().active, 3, "group 2's tab 4");
     }
 
     #[test]

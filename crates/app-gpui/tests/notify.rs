@@ -154,7 +154,7 @@ fn stale_click_for_a_worktree_with_no_tabs_opens_one_shell() {
         !c.layout.worktrees.contains_key(Path::new(APP)) && c.closing.is_empty() && !c.undo.busy()
     });
     h.settle();
-    h.command(Command::NextWorktree);
+    // Rex tabs (G18): closing app's last tab already went back to app-x, viewed before.
     h.wait_core("app-x selected", |c| {
         c.layout.selected.as_deref() == Some(Path::new(APP_X)) && c.pending_spawns.is_empty()
     });

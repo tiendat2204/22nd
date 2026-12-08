@@ -699,6 +699,7 @@ impl WorkspaceCore {
                     fx.merge(self.run(Command::OpenLauncher));
                 }
             }
+            SidebarAction::CloseWorktreeTabs(path) => self.request_close_worktree_tabs(&path),
         }
         fx.toggle_changes |= self.changes_gen != gen;
         fx

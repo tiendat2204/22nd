@@ -256,6 +256,8 @@ pub struct WorkspaceCore {
     pub undo: UndoState,
     /// Focus history (`workspace::focus_history`).
     pub focus_track: FocusTrack,
+    /// Rex tabs: the selected tab as the last tick saw it (`workspace::rex_tabs`).
+    pub rex_watch: Option<crate::workspace::rex_tabs::Watched>,
     /// A layout rebuild waiting or in progress (`workspace::rebuild`, R6).
     pub rebuild: RebuildState,
     /// The Activity sidebar mode (`models::activity`).
@@ -368,6 +370,7 @@ impl WorkspaceCore {
             program: ProgramTrack::default(),
             undo: UndoState::default(),
             focus_track: FocusTrack::default(),
+            rex_watch: None,
             rebuild: RebuildState::default(),
             activity: ActivityState::default(),
             keymap: Arc::new(Keymap::default()),
@@ -709,7 +712,11 @@ impl WorkspaceCore {
                     self.snapshot.find(s).is_none() && !self.layout.worktrees.contains_key(s)
                 });
                 if self.started && (self.layout.selected.is_none() || gone) {
-                    self.initial_selection();
+                    // Rex tabs: the tab viewed before, else the first worktree as today.
+                    let lost = self.rex_watch.as_ref().map(|w| w.worktree.clone());
+                    if !(self.features.rex_tabs && self.fall_back(lost.as_deref())) {
+                        self.initial_selection();
+                    }
                 }
             }
         }
@@ -852,7 +859,8 @@ impl WorkspaceCore {
     /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the
     /// accounts' agent counts, the program reports (`poll_program`),
     /// [`Self::update_pane_statuses`] (the watched session is [`Self::focused_session_now`],
-    /// and only while the window is focused), the focus history (`track_focus`) and Undo Close
+    /// and only while the window is focused), Rex tabs (`tick_rex_tabs`: flatten, selection
+    /// fallback), the focus history (`track_focus`) and Undo Close
     /// expiry (`expire_undo`), a finished update check, then the settings and layout saves.
     /// The run clock is [`Self::clock`]. The Rex-adopt steps act only with their `Features`
     /// flag on, and only here: the egui frame never runs them.
@@ -898,6 +906,9 @@ impl WorkspaceCore {
         let clock = self.clock(now);
         let focused = self.focused_session_now().filter(|_| window_focused);
         self.update_pane_statuses(focused, clock);
+        // Rex tabs: flatten (sidebar layout) and follow a selected tab that went, before the
+        // focus history records where focus is now.
+        self.tick_rex_tabs();
         if self.features.focus_history {
             self.track_focus();
         }

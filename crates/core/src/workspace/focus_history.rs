@@ -141,7 +141,7 @@ impl WorkspaceCore {
     }
 
     /// Whether `s` can still be focused: its worktree has the pane in some tab.
-    fn spot_alive(&self, s: &FocusSpot) -> bool {
+    pub(crate) fn spot_alive(&self, s: &FocusSpot) -> bool {
         self.layout
             .worktrees
             .get(&s.worktree)
@@ -185,9 +185,14 @@ impl WorkspaceCore {
             history.forward(&alive)
         };
         self.focus_track.history = history;
-        let Some(spot) = target else {
-            return;
-        };
+        if let Some(spot) = target {
+            self.land_on(&spot);
+        }
+    }
+
+    /// Focus `spot` at once (switching worktree and tab when needed) and visit where focus
+    /// actually landed, so the next `track_focus` does not truncate the forward history.
+    pub(crate) fn land_on(&mut self, spot: &FocusSpot) {
         // Not `focus_session`: pane id, keeps CHANGES open, handles placeholders and a gone pane.
         self.select(&spot.worktree);
         if let Some(wt) = self.layout.worktrees.get_mut(&spot.worktree) {
