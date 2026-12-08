@@ -15,6 +15,8 @@ the X1 brief, the X1a–X1h task reports and the session handoff
 - F3 and F5 (merged later that night) added G86–G97, and Rex parity batch G (2026-12-08 night) added G98–G129. Their
   references point at gpui-port 7516397, except tasks G3 and G8 (G118–G129), which point at df7f802. Batch G's
   sources are in `.superpowers/sdd/rex-parity-3/`. Task names G1–G8 there are not gap ids G01–G08 here.
+- The Mac run of 2026-12-08 added G130–G137. Their references point at gpui-port 186fe3f, and their sources are the
+  `mac-*.md` files and `task-parked-delete-report.md` in `.superpowers/sdd/rex-parity-3/`.
 - The gaps of the gpui frontend itself (accessibility, IME, gpui limits) are in
   `crates/app-gpui/KNOWN-GAPS.md`.
 - The task reports cited here (`task-<ID>-report.md`) are in `.superpowers/sdd/2026-12-07-rex-adopt/`.
@@ -426,7 +428,7 @@ Docs
 - **G85: parity rows missing.** `docs/handoff/gpui-parity.md`. Scenario: no rows for E3, E4, E5 or F6, and the
   row-count line was not updated after F2's P59. Fix: add the rows with the tests the reports list, then set Result
   after the Mac run. Source: E3 review M4, E5 review M6, `task-E4-report.md`, `task-F6-report.md`,
-  `task-F2-report.md`.
+  `task-F2-report.md`. Done: P60–P63, and the count line, after the Mac run of 2026-12-08.
 
 F3, copy mode (merged 4d05990 and rx-f3b 487e8d0)
 - **G86: a false history top can refuse a valid yank with "Copy cancelled: N lines were not available".**
@@ -645,6 +647,80 @@ Docs
 - **G117: no parity rows for F3, F5 and batch G.** `docs/handoff/gpui-parity.md`. Scenario: copy mode, Quick Terminal
   and tasks G1–G8 have no row, so the Mac run has nowhere to record a result. Fix: add the rows with the tests the
   reports list, then set Result after the Mac run. Source: `task-G1-report.md` and `task-G2-report.md` "Later".
+  Done: P64–P72 (G7 is in P55), with Results from the Mac run of 2026-12-08.
+
+### Mac run of 2026-12-08: gaps left
+
+The results are in `docs/handoff/2026-12-07-session-handoff.md`, "Mac run of 2026-12-08: results".
+
+Paste (task G2)
+- **G130: the paste dir is checked by path, not through an open fd.** `prepare_dir`, `check_parent` and `check_dir`
+  (`crates/core/src/terminal/paste.rs`). Scenario: the checks (owner, 0700, not a symlink, parent not group- or
+  world-writable unless sticky) look the path up, and the file is then created by path. Between the check and the
+  create there is a short race in which another local user who can write the parent could swap the dir. The parent
+  check (8c2b0b0) leaves only a parent the user owns or a sticky one, which narrows it. Fix: open the dir once
+  (`O_DIRECTORY | O_NOFOLLOW`), `fstat` it, and create the file with `openat`. Source: the Codex review of the paste
+  fix (8c2b0b0), `progress.md` "Mac run 2026-12-08".
+
+Ghostty alt-screen count (f010537)
+- **G131: review lows of the alt-screen resize count (L1–L4).** `count_piece`, `resized_in_alt`
+  (`crates/term/src/engine/ghostty/history.rs`).
+  - An alternate-screen switch split across writes is seen only when a write ends at the switch's final `h`. In
+    other cuts the entry is not seen, and the marks go on leaving after a resize, as before the fix.
+  - RIS (`ESC c`) sent on the alternate screen after a resize: the review left this case open.
+  - Output written in the same piece as the leave (`?1049l` and then text): the review left this case open.
+  - No test for a rewrap (reflow) across the leave, for a nested `?1049h` while already on the alternate screen, or
+    for `CSI 3 J` sent on the alternate screen.
+  Fix: tests first, then handle any cut the tests show. Source: f010537 review, `progress.md`.
+- **G132: a test name is out of date (N1).** `scroll_epoch_moves_on_full_reset_and_alt_screen_resize`
+  (`crates/term/src/engine/ghostty/tests.rs`). Since f010537 a resize on the alternate screen is counted and the epoch
+  stays; only RIS moves it in that test. Fix: rename it, for example `scroll_epoch_moves_on_full_reset_only`. Source:
+  f010537 review.
+- **G133: SGR 21 differs between the engines (N2).** Ghostty (libghostty-vt) maps SGR 21 to a double underline
+  (ECMA-48, xterm); alacritty (vte 0.15, `[21] => Attr::CancelBold`) cancels bold. Scenario: a program that sends
+  SGR 21 shows an underline on Ghostty and none on alacritty. The render corpus now uses `4:2` for its double-underline
+  case. Also, `.superpowers/sdd/2026-12-07-ghostty-engine/task-GE5-report.md:114` says "`SGR 21` being a double
+  underline in both", which is wrong. Fix: none needed in the engine; correct the GE5 report. Source:
+  `mac-run-core.md` item 2, f010537 review.
+- **G134: Ghostty keeps about 4% less scrollback than configured.** libghostty-vt trims history in whole pages, so a
+  5000-line limit kept 4793 lines on the Mac. Scenario: the oldest ~200 lines of a full scrollback are gone earlier
+  than on alacritty. `tests/session.rs` already allows `4000..=5000`, and the long-history round trip now allows 4/5.
+  Fix: none planned; ask libghostty-vt for a little more than the limit if exact parity matters. Source:
+  `mac-run-core.md` item 3.
+
+Worktree delete and parked sessions (750926e, 97ee4fe, 186fe3f)
+- **G135: lows left by the parked-delete fix.**
+  - An old daemon (protocol 7, built before 750926e) still closes the connection on a frame it cannot decode. A
+    delete against it costs a reconnect before the lookup is switched off for that pid and epoch (two in all, with
+    the retry), and its parked sessions from an earlier app run are still missed. It happens only when
+    `connect_upgrading` failed to take over the old daemon.
+  - A worktree reached through a symlinked path gets a different tag. `Registry::parked_with_tag` matches the exact
+    tag, so a session spawned under one spelling of the path is not found by a delete under the other.
+  - The req-first rule for appended `ClientMsg`s (index 19 and up start with `req: u32`, so the daemon can answer
+    `UNKNOWN_REQUEST`) is enforced only by a test, `appended_client_msgs_carry_req_first`
+    (`crates/proto/tests/proto.rs`), not by the type.
+  Fix: canonicalise worktree paths before tagging; the others need nothing now. Source:
+  `task-parked-delete-report.md` and its two follow-ups.
+
+Text-editing keys (task G1)
+- **G136: in vim, ⌘← sends ^A and ⌥→ sends ESC f.** Seen on the Mac (`vim -u NONE -N`). Normal mode: ⌘← increments
+  the number under the cursor (10 → 11); ⌥→ leaves an `f` motion pending. Insert mode: ⌘← re-inserts the last insert;
+  ⌥→ leaves insert mode and arms `f`, so the next key jumps. ESC b/f suits zsh and readline but misfires in vim. Fix:
+  the opt-out (G98) or CSI 1;3D/1;3C for ⌥←/→ (G100). Source: `mac-hand-G1-G5-G6.md` G1 check 5.
+
+Hand-check method
+- **G137: notes for the next background hand-check run.** Not product gaps.
+  - Parallel GUI instances cross-talk. Every instance opens at the same frame (320,155 1280×800) and covers the
+    others; input meant for one agent's instance reached another's (a shell history held a command its agent never
+    typed); an instance came to the front without being asked; the clipboard was written by another agent's
+    instance. Run one GUI agent at a time, or move each window apart first.
+  - A covered window stops redrawing. Input is still processed, but screenshots show a stale frame until the window
+    is uncovered (a band appeared about a minute late). A non-key window also repainted only on its next input.
+    Read results from files or the clipboard, or keep the window visible.
+  - A fresh `TWENTY2ND_HOME` has no repo, so the body shows "⌘O add a repo" and a palette Terminal spawns nothing.
+    Adding one needs the ⌘O system dialog. Instead, quit, write `repos.json` and `layout.json` pointing at a
+    `git init`ed dir (as `crates/app-gpui/scripts/probe-lib.sh` does), and relaunch.
+  Source: `mac-hand-G1-G5-G6.md` findings, `mac-hand-G2-G3-G4.md` setup notes, `mac-hand-G7-G8.md` notes.
 
 ## Left for the Mac
 
