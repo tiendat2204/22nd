@@ -75,6 +75,14 @@ impl WorkspaceCore {
         self.rex_watch = self.watched_now();
     }
 
+    /// The selection changed (`select_with`): watch its tab from now on, not the last tick's.
+    /// A tab selected and closed before the next tick (one pump turn) still falls back.
+    pub(crate) fn rex_watch_selection(&mut self) {
+        if self.features.rex_tabs && !self.epoch_pending {
+            self.rex_watch = self.watched_now();
+        }
+    }
+
     fn watched_now(&self) -> Option<Watched> {
         let sel = self.layout.selected.as_ref()?;
         let tab = self.layout.worktrees.get(sel)?.active_tab()?;
