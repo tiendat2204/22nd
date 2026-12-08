@@ -334,14 +334,20 @@ impl Session {
         kind: EngineKind,
     ) -> anyhow::Result<Session> {
         let size = normalize(size);
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: size.rows,
-                cols: size.cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .context("open pty")?;
+        let pair = {
+            // macOS `openpty(3)` is not thread-safe: concurrent calls fail now and then
+            // ("Unknown error: -6"), e.g. several sessions spawned at once. One at a time.
+            static OPENPTY: Mutex<()> = Mutex::new(());
+            let _one = lock(&OPENPTY);
+            native_pty_system()
+                .openpty(PtySize {
+                    rows: size.rows,
+                    cols: size.cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .context("open pty")?
+        };
 
         let lang = std::env::var("LANG")
             .ok()

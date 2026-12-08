@@ -134,8 +134,7 @@ fn focus_moves_between_groups_and_the_status_line_follows() {
     assert_eq!(wt_of(&h).focused_group().active, 0);
     // The status line's pane is the focused group's focused pane.
     let left_first = group_sessions(&h)[0][0];
-    let info = h.view.core.infos.get_mut(&left_first).unwrap();
-    info.status.agent = Some(AgentKind::Claude);
+    h.edit_info(left_first, |i| i.status.agent = Some(AgentKind::Claude));
     assert_eq!(h.view.focus_facts(0).agent, Some("claude"));
     cmd_alt(&mut h, egui::Key::ArrowRight);
     assert_eq!(wt_of(&h).focused, ids[1]);
@@ -312,10 +311,7 @@ fn a_group_with_an_agent_asks_before_its_tab_closes() {
         state: AgentState::Running,
         attention: false,
     };
-    h.view.core.infos.get_mut(&right).unwrap().status = running;
-    if let Some(i) = lock(&h.backend.infos).get_mut(&right) {
-        i.status = running;
-    }
+    h.edit_info(right, |i| i.status = running);
     h.cmd(egui::Key::W, true);
     assert!(matches!(h.view.core.dialog, Some(Dialog::Close { tab: true, agents: 1, .. })));
     assert!(!h.backend.calls().iter().any(|c| matches!(c, Call::Kill(_))));
@@ -436,10 +432,7 @@ fn group_screens() {
         state: AgentState::Running,
         attention: false,
     };
-    if let Some(i) = lock(&h.backend.infos).get_mut(&first) {
-        i.status = running;
-    }
-    h.view.core.infos.get_mut(&first).unwrap().status = running;
+    h.edit_info(first, |i| i.status = running);
     cmd_alt(&mut h, egui::Key::ArrowRight);
     // From here on every frame is tracked at 2x, so the atlas is complete.
     crate::theme::install_fonts(&h.ctx);
@@ -529,6 +522,7 @@ fn split_group_on_a_worktree_without_tabs_opens_one_group() {
     h.settle();
     let sel = h.view.core.layout.selected.clone().unwrap();
     // Its shell is gone too, so no poll adopts it back before the split.
+    h.no_refresh_in_flight();
     for id in group_sessions(&h).concat() {
         lock(&h.backend.infos).remove(&id);
         h.view.core.infos.remove(&id);
@@ -564,10 +558,7 @@ fn an_unwatched_run_marks_its_worktree_done_and_is_counted() {
             state,
             attention: false,
         };
-        if let Some(i) = lock(&h.backend.infos).get_mut(&unfocused) {
-            i.status = status;
-        }
-        h.view.core.infos.get_mut(&unfocused).unwrap().status = status;
+        h.edit_info(unfocused, |i| i.status = status);
         h.frame(vec![]);
     };
     let mark = |h: &Harness| {
@@ -620,16 +611,12 @@ fn frame_window(h: &mut Harness, focused: bool) -> egui::FullOutput {
 
 /// Set the agent status of `id` in the backend and the view.
 fn set_agent(h: &mut Harness, id: SessionId, state: AgentState) {
-    h.no_refresh_in_flight();
     let status = twenty2nd_proto::AgentStatus {
         agent: Some(AgentKind::Claude),
         state,
         attention: false,
     };
-    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
-        i.status = status;
-    }
-    h.view.core.infos.get_mut(&id).unwrap().status = status;
+    h.edit_info(id, |i| i.status = status);
 }
 
 fn selected_mark(h: &Harness) -> Option<twenty2nd_ui::status_mark::MarkKind> {
@@ -711,10 +698,7 @@ fn painted(out: &egui::FullOutput, text: &str) -> usize {
 /// Set `id`'s agent status with `attention` in the backend and the view.
 fn set_agent_attention(h: &mut Harness, id: SessionId, state: AgentState, attention: bool) {
     set_agent(h, id, state);
-    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
-        i.status.attention = attention;
-    }
-    h.view.core.infos.get_mut(&id).unwrap().status.attention = attention;
+    h.edit_info(id, |i| i.status.attention = attention);
 }
 
 #[test]
@@ -806,6 +790,9 @@ fn exited_zoomed_session_clears_zoom() {
     h.command(Command::ZoomPane);
     let session = h.tab().focused_session().unwrap();
     assert!(h.tab().zoomed.is_some());
+    // The view must have seen it alive while zoomed (a pane that had already exited stays
+    // zoomed); the new shell's info arrives with a sessions refresh, on its own schedule.
+    h.until(|v| v.core.zoomed_alive.contains(&session));
     if let Some(i) = lock(&h.backend.infos).get_mut(&session) {
         i.exit = Some(twenty2nd_term::Exit { code: Some(0) });
     }
@@ -977,13 +964,10 @@ fn set_program(
         state,
         attention,
     };
-    if let Some(i) = lock(&h.backend.infos).get_mut(&id) {
+    h.edit_info(id, |i| {
         i.status = status;
         i.title = Some(title.to_owned());
-    }
-    let i = h.view.core.infos.get_mut(&id).unwrap();
-    i.status = status;
-    i.title = Some(title.to_owned());
+    });
 }
 
 /// One split-right tab on `/r/app` with both shells' infos in: `(left, right)` panes and

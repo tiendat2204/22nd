@@ -65,6 +65,8 @@ fn close_band_keeps_its_target_when_tabs_shift() {
     h.view.request_close_tab(Some(1));
     assert!(matches!(h.view.core.dialog, Some(Dialog::Close { tab: true, .. })));
     // ...and the first tab goes meanwhile (a kill finished): indexes shift.
+    // A refresh asked before the removal must not bring the session back.
+    h.no_refresh_in_flight();
     lock(&h.backend.infos).remove(&ids[0]);
     h.view.forget_pane(ids[0]);
     assert_eq!(tab_sessions(&h), vec![ids[1], ids[2]]);
@@ -77,6 +79,8 @@ fn close_band_keeps_its_target_when_tabs_shift() {
 fn close_band_does_nothing_when_its_target_is_gone() {
     let (mut h, ids) = three_agent_tabs();
     h.view.request_close_tab(Some(2));
+    // A refresh asked before the removal must not bring the session back.
+    h.no_refresh_in_flight();
     lock(&h.backend.infos).remove(&ids[2]);
     h.view.forget_pane(ids[2]);
     h.press(egui::Key::Enter, egui::Modifiers::NONE);

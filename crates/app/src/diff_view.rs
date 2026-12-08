@@ -123,8 +123,9 @@ impl DiffView {
             if r {
                 self.state.refresh();
             }
-            // A new selection (or reload) starts its diff in this same frame.
-            self.state.poll();
+            // A new selection starts its diff in this same frame. Not the list: one landing
+            // now would be drawn without the header (already drawn) counting it.
+            self.state.poll_doc();
         }
 
         match self.state.files() {
@@ -675,7 +676,21 @@ mod tests {
                 if want(&t) {
                     return t;
                 }
-                assert!(Instant::now() < deadline, "not reached; on screen: {t:?}");
+                // The list is never re-read on its own: a failed read cannot recover, so say so
+                // now, with git's error, instead of after the deadline.
+                if let Files::Failed(e) = self.view.state.files() {
+                    panic!("the file list failed: {e}; on screen: {t:?}");
+                }
+                let files = match self.view.state.files() {
+                    Files::Loading(_) => "still loading".to_owned(),
+                    Files::Ready(v) => format!("{} files ready", v.len()),
+                    Files::Failed(_) => unreachable!(),
+                };
+                assert!(
+                    Instant::now() < deadline,
+                    "not reached ({files}, doc {:?}); on screen: {t:?}",
+                    self.view.state.doc().path()
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         }

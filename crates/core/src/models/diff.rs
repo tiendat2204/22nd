@@ -428,6 +428,11 @@ impl DiffState {
 
     /// Collect finished jobs; start the diff of the selected file when it is not loaded.
     pub fn poll(&mut self) {
+        self.poll_files();
+        self.poll_doc();
+    }
+
+    fn poll_files(&mut self) {
         if let Files::Loading(job) = &mut self.files {
             match job.poll() {
                 JobPoll::Pending => {}
@@ -444,6 +449,11 @@ impl DiffState {
                 JobPoll::Gone => self.files = Files::Failed("the git job failed".to_owned()),
             }
         }
+    }
+
+    /// Start the selected file's diff when it is not loaded; collect a finished one. Not the
+    /// list: a caller that already drew a frame's header can call this alone.
+    pub fn poll_doc(&mut self) {
         // A new selection starts its diff at once, dropping any pending one; the worker is
         // serial, so a job that is no longer wanted skips itself (see `ticket`).
         let want = self.current().cloned();
