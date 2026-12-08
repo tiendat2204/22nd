@@ -399,11 +399,14 @@ fn handle(
             )));
             None
         }
-        // Legacy (dev builds of one day): parked sessions only, as those builds answered.
-        ClientMsg::ListParked { req, tag } => Some(DaemonMsg::ParkedList {
-            req,
-            ids: registry.parked_with_tag(&tag),
-        }),
+        // Index 18 meant `ListParked` (parked only) in some dev builds and `ListTagged` (the
+        // full list) in 406c8a0: which one a client means cannot be told, and a parked-only
+        // answer read as the full list would let a delete go ahead. Refuse it with an error
+        // that is not `UNKNOWN_REQUEST`, so every such client stops the delete.
+        ClientMsg::ListParked { req, tag: _ } => Some(error(
+            Some(req),
+            anyhow::anyhow!("superseded request (index 18): update 22nd and try again"),
+        )),
         ClientMsg::ListTagged { req, tag } => Some(DaemonMsg::TaggedList {
             req,
             ids: registry.tagged(&tag),

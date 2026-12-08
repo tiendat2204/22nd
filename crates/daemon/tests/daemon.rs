@@ -867,8 +867,9 @@ fn parked_sessions_listed_by_tag_for_another_client() {
     assert!(!pid_alive(pid), "the parked process outlived its kill");
     assert!(ask(&mut b, "/r/app-x").is_empty());
     assert_eq!(ask(&mut b, "/r/app-y"), vec![other]);
-    // A live session of the tag is in `TaggedList`; the legacy `ListParked` (dev builds of one
-    // day) is still answered as they did, with `ParkedList` and the parked ones only.
+    // A live session of the tag is in `TaggedList`. Index 18 (`ListParked` in some dev builds,
+    // the full list in 406c8a0) is refused with an error that is not `UNKNOWN_REQUEST`, so
+    // every client that sends it stops its delete rather than trust a partial answer.
     let live = b.spawn(spec("/bin/sleep", &["1000"], "/r/app-y"), SIZE);
     assert_eq!(ask(&mut b, "/r/app-y"), vec![other, live]);
     let req = b.req();
@@ -876,12 +877,19 @@ fn parked_sessions_listed_by_tag_for_another_client() {
         req,
         tag: "/r/app-y".into(),
     });
-    let parked = b.wait_for("ParkedList", |m| match m {
-        DaemonMsg::ParkedList { req: r, ids } if *r == req => Some(ids.clone()),
-        DaemonMsg::TaggedList { req: r, .. } if *r == req => panic!("TaggedList for ListParked"),
+    let refused = b.wait_for("Error for index 18", |m| match m {
+        DaemonMsg::Error {
+            req: Some(r),
+            message,
+        } if *r == req => Some(message.clone()),
+        DaemonMsg::ParkedList { req: r, .. } | DaemonMsg::TaggedList { req: r, .. }
+            if *r == req =>
+        {
+            panic!("index 18 must be refused, not answered with a list")
+        }
         _ => None,
     });
-    assert_eq!(parked, vec![other]);
+    assert_ne!(refused, twenty2nd_proto::UNKNOWN_REQUEST);
     b.send(ClientMsg::Kill { session: other });
     b.send(ClientMsg::Kill { session: live });
 }
