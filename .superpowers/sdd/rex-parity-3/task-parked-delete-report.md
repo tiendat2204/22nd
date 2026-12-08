@@ -166,3 +166,48 @@ Worktree `/Users/admin/WebstormProjects/22nd-mac-delete2`, branch `mac-delete2`,
    - bl-port's files (`daemon/tests/detail.rs`, term, egui) are untouched.
 
 Gates: fmt ok. Clippy native and Windows (`--all-targets -D warnings`) clean. proto, daemon, client and core tests all ok (core lib 1139, daemon e2e 42, client e2e 14, handoff 28, client lib 35, proto 19). Light 423. check-standalone ok.
+
+## Follow-up 4 (fix-tagged)
+
+Worktree `/Users/admin/WebstormProjects/22nd-fix-tagged`, branch `fix-tagged`, base `main` 406c8a0. Not pushed.
+
+1. **New wire codes for the full tagged query.** `ListParked`/`ParkedList` were pushed in dev builds (230733b..efe65cd) and answered with parked sessions only, at the indices Follow-up 3 reused for `ListTagged`/`TaggedList`. A new client talking to such a daemon would have taken that partial list as complete.
+   - `ClientMsg::ListTagged { req, tag }` is now index 19 and `DaemonMsg::TaggedList { req, ids }` index 18, both with `req` first. `CLIENT_MSG_VARIANTS` = 20. Protocol stays 7, handoff 4.
+   - Index 18/17 are back under their old names `ListParked`/`ParkedList`, as legacy. They still decode. The daemon answers `ListParked` with parked-only (`Registry::parked_with_tag`, restored: waiting parked ones plus parked ones being killed), as those builds did.
+   - The client routes a `ParkedList` to its pending request but never takes it as the answer to `ListTagged`: it gives `TaggedError::Other`.
+   - Such a dev daemon gets `ListTagged` at 19, which it does not know, so it answers `UNKNOWN_REQUEST` (it already skipped unknown frames). That aborts the delete.
+2. **The "dropped twice means unsupported" heuristic is gone**, and so are `no_list_tagged` and `daemon_at`. A dropped request is still asked once more after the reconnect, so a brief drop of a current daemon gets its answer. A second drop is `Other`, even from the same pid and epoch. Nothing is remembered, and the next delete asks again. Support is confirmed only by a real `TaggedList`.
+3. **No `List`-only fallback.** `stop_worktree_sessions` turns any `tagged_sessions` error (`Unsupported` from `UNKNOWN_REQUEST`, a drop, a timeout, a legacy answer, another epoch) into an abort that starts with `dialogs::CANNOT_CHECK`: "This daemon cannot list the worktree's terminals; nothing was deleted, but its open terminals may already have been stopped. Quit and reopen 22nd to update the daemon, then try again." The error detail follows in parentheses. The app takes over an older daemon at launch, so this happens only when that upgrade failed.
+   - The order is unchanged. Layout ids and live `List` sessions are killed first, then the rest of the tagged set, then the daemon is asked again, and the delete aborts if anything remains.
+   - `TaggedError::Unsupported` stays as a distinct error, but its docs no longer allow a fallback.
+4. **Docs.** `msg.rs` module and variant docs, `Backend::tagged_sessions`, `DaemonClient::tagged_sessions`, `FakeBackend` flags, `KNOWN-GAPS.md` G135 (the old-daemon item now describes the abort), and the handoff's Codex #1 row (marked superseded).
+
+### Tests (written first)
+
+The client and core ones were verified red against the old behaviour: two drops gave `Unsupported`, `ParkedList` was accepted, and `Unsupported` fell back. 4 failed.
+
+- client:
+  - `list_tagged_dropped_twice_is_an_error_not_unsupported`: a brief drop gets its answer. The same daemon dropping twice gives `Other` (two rounds), and the next call asks again and takes a real answer. It replaces `list_tagged_is_switched_off_only_for_a_daemon_that_drops_it_twice`.
+  - `a_legacy_parked_list_answer_is_never_the_full_list`: the raw bytes `[17, req, 1, 5]` give `Other` in under 2 s.
+  - `list_tagged_answers_or_falls_back_without_waiting` is renamed `…_or_fails_without_waiting`.
+- core:
+  - `delete_aborts_when_the_tagged_list_is_unsupported`: the live session is killed, the parked one is not, git never runs, and the error starts with `CANNOT_CHECK`.
+  - `undo_close::worktree_delete_stops_when_the_tagged_list_is_unsupported`.
+  - Both replace the "goes on" tests. The timeout tests now check the new message, including "may already have been stopped".
+- proto:
+  - golden bytes: `ListParked` `[18, 7, 2, '/', 'w']`, `ParkedList` `[17, …]`, `ListTagged` `[19, 7, 2, '/', 'w']`, `TaggedList` `[18, 7, 2, 1, 0xac, 0x02]`;
+  - indices 18/19 and 17/18, and `CLIENT_MSG_VARIANTS` = 20;
+  - the req-first test covers 18 and 19;
+  - `unknown_request_id` treats 20 as the first unknown index, and 19 as known.
+- daemon:
+  - `park::tests::tagged_lists_live_and_parked_of_that_tag_only` also checks `parked_with_tag`, which leaves out the live session.
+  - e2e `parked_sessions_listed_by_tag_for_another_client`: a live session of the tag is in `TaggedList`, and a raw `ListParked` gets `ParkedList` with the parked one only.
+  - The real-daemon end-to-end test `worktree_delete_stops_live_parked_and_exiting_sessions_of_a_quit_app` is unchanged and passes.
+
+### Gates (shared target)
+
+- fmt: ok.
+- Clippy native and Windows (`--all-targets -D warnings`): clean.
+- `cargo test -p twenty2nd-proto -p twenty2nd-daemon -p twenty2nd-client -p twenty2nd-core`: all ok. Counts: proto 25 + 19, core lib 1139, client lib 36, daemon lib 51, daemon e2e 42, client e2e 14, handoff 28.
+- `TWENTY2ND_SCHEME=light cargo test -p twenty2nd`: 424 passed.
+- `check-standalone`: ok.

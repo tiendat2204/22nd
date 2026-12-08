@@ -55,7 +55,9 @@ impl std::error::Error for NoSuchSession {}
 /// Why [`Backend::tagged_sessions`] has no answer.
 #[derive(Debug)]
 pub enum TaggedError {
-    /// Confirmed not to have the query (a daemon built before it): fall back to `sessions`.
+    /// The backend does not have the query (a daemon that answered `UNKNOWN_REQUEST`, or a
+    /// backend without it). Never a reason to fall back to `sessions`, which leaves out
+    /// parked sessions: the caller must treat the answer as unknown.
     Unsupported,
     /// Anything else (no answer in time, connection lost, refused, another epoch): the
     /// answer is unknown, so a session may still run.
@@ -169,9 +171,10 @@ pub trait Backend: Send + Sync {
     /// Every session tagged `tag`, in one answer: live, parked for Undo Close (also by an
     /// earlier app run: [`sessions`](Self::sessions) leaves those out) and being killed.
     /// Deleting a worktree stops these, then asks again to confirm none is left. Blocks for
-    /// the answer: never call it on the UI thread. [`TaggedError::Unsupported`] only when the
-    /// backend is known not to have the query (an older daemon); the caller may then fall
-    /// back to `sessions`. Any other failure is [`TaggedError::Other`]: the answer is unknown.
+    /// the answer: never call it on the UI thread. `Ok` only for a real answer.
+    /// [`TaggedError::Unsupported`] when the backend says it does not have the query (an older
+    /// daemon); any other failure is [`TaggedError::Other`]. Either way the answer is unknown,
+    /// and a worktree delete must not go ahead.
     fn tagged_sessions(&self, _tag: &str) -> Result<Vec<SessionId>, TaggedError> {
         Err(TaggedError::Unsupported)
     }

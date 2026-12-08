@@ -566,28 +566,28 @@ fn worktree_delete_stops_sessions_an_earlier_run_parked() {
     }
 }
 
-/// A daemon confirmed older than `ListTagged` (the same daemon dropped it twice, or it
-/// answered `UNKNOWN_REQUEST`) does not hold the delete up: it goes on as before, stopping
-/// the live sessions it lists.
+/// A daemon that cannot answer `ListTagged` (it answered `UNKNOWN_REQUEST`) never lets the
+/// delete fall back to `List`: the delete stops with the update message, the worktree stays,
+/// and the parked session is not killed blind.
 #[test]
-fn worktree_delete_goes_on_when_the_tagged_list_is_unsupported() {
+fn worktree_delete_stops_when_the_tagged_list_is_unsupported() {
     let mut r = rig();
     r.select("/r/app-x");
-    let live = r.all_sessions();
-    assert!(!live.is_empty());
     let parked = parked_by_an_earlier_run(&r);
     *lock(&r.backend.tagged_unsupported) = true;
     delete_app_x(&mut r);
-    assert!(r.core.dialog.is_none(), "the delete finished");
-    assert!(!app_x_exists(&r));
-    for id in live {
-        assert!(r.kills().contains(&id));
-    }
-    assert!(!r.kills().contains(&parked), "unknown, as today");
+    assert!(
+        matches!(&r.core.dialog, Some(Dialog::Delete { error: Some(e), .. })
+            if e.starts_with(crate::workspace::dialogs::CANNOT_CHECK)),
+        "{:?}",
+        r.core.dialog.is_some()
+    );
+    assert!(app_x_exists(&r), "git ran without knowing every session");
+    assert!(!r.kills().contains(&parked));
     assert_eq!(*lock(&r.backend.tagged_asked), vec!["/r/app-x".to_owned()]);
 }
 
-/// The tagged list is not answered (a timeout, or a drop not confirmed as an older daemon):
+/// The tagged list is not answered (a timeout, or a dropped connection):
 /// the delete stops with an error, the worktree stays, and the parked session is not
 /// forgotten about; once the daemon answers, the delete stops it and goes ahead.
 #[test]
@@ -599,7 +599,7 @@ fn worktree_delete_stops_when_the_sessions_cannot_be_checked() {
     delete_app_x(&mut r);
     assert!(
         matches!(&r.core.dialog, Some(Dialog::Delete { error: Some(e), .. })
-            if e.contains("Could not check the terminals kept for Undo Close; nothing was deleted")),
+            if e.starts_with(crate::workspace::dialogs::CANNOT_CHECK)),
         "{:?}",
         r.core.dialog.is_some()
     );

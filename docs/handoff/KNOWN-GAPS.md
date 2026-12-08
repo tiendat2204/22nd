@@ -688,19 +688,21 @@ Ghostty alt-screen count (f010537)
   Fix: none planned; ask libghostty-vt for a little more than the limit if exact parity matters. Source:
   `mac-run-core.md` item 3.
 
-Worktree delete and parked sessions (750926e, 97ee4fe, 186fe3f)
+Worktree delete and parked sessions (750926e, 97ee4fe, 186fe3f, ed574f9, fix-tagged)
 - **G135: lows left by the parked-delete fix.**
-  - An old daemon (protocol 7, built before 750926e) still closes the connection on a frame it cannot decode. A
-    delete against it costs a reconnect before the lookup is switched off for that pid and epoch (two in all, with
-    the retry), and its parked sessions from an earlier app run are still missed. It happens only when
-    `connect_upgrading` failed to take over the old daemon.
-  - A worktree reached through a symlinked path gets a different tag. `Registry::parked_with_tag` matches the exact
+  - A daemon that cannot answer `ListTagged` (ClientMsg 19), whether built before it (it closes the connection or
+    answers `UNKNOWN_REQUEST`) or one of the dev builds of 230733b..efe65cd (which knew only the parked-only
+    `ListParked` at 18), makes every worktree delete abort: "This daemon cannot list the worktree's terminals;
+    nothing was deleted…". The live terminals of the worktree are stopped before the abort. It never falls back
+    to `List`. It happens only when `connect_upgrading` failed to take over the old daemon; quitting and
+    reopening 22nd retries the takeover.
+  - A worktree reached through a symlinked path gets a different tag. `Registry::tagged` matches the exact
     tag, so a session spawned under one spelling of the path is not found by a delete under the other.
-  - The req-first rule for appended `ClientMsg`s (index 19 and up start with `req: u32`, so the daemon can answer
+  - The req-first rule for appended `ClientMsg`s (index 20 and up start with `req: u32`, so the daemon can answer
     `UNKNOWN_REQUEST`) is enforced only by a test, `appended_client_msgs_carry_req_first`
     (`crates/proto/tests/proto.rs`), not by the type.
   Fix: canonicalise worktree paths before tagging; the others need nothing now. Source:
-  `task-parked-delete-report.md` and its two follow-ups.
+  `task-parked-delete-report.md` and its follow-ups (1 to 4).
 
 Text-editing keys (task G1)
 - **G136: in vim, ⌘← sends ^A and ⌥→ sends ESC f.** Seen on the Mac (`vim -u NONE -N`). Normal mode: ⌘← increments

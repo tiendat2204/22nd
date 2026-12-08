@@ -70,10 +70,10 @@ pub struct FakeBackend {
     /// Parked sessions: hidden from `sessions`, until unparked.
     pub parked: Mutex<std::collections::BTreeSet<SessionId>>,
     /// When set, `tagged_sessions` is `Unsupported`, as from a daemon built before
-    /// `ListTagged`.
+    /// `ListTagged` that answers `UNKNOWN_REQUEST`.
     pub tagged_unsupported: Mutex<bool>,
     /// When set, `tagged_sessions` fails with `Other`, as when the daemon does not answer in
-    /// time.
+    /// time or drops the connection.
     pub tagged_timeout: Mutex<bool>,
     /// Every `tagged_sessions` tag asked, in order.
     pub tagged_asked: Mutex<Vec<String>>,

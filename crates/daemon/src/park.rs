@@ -326,6 +326,10 @@ mod tests {
         assert_eq!(reg.tagged("/r/x"), vec![a, b, live]);
         assert_eq!(reg.tagged("/r/y"), vec![other]);
         assert_eq!(reg.tagged("/r/z"), Vec::<SessionId>::new());
+        // The legacy `ListParked` answer is parked-only, as the dev builds that sent it: the
+        // live session is not in it.
+        assert_eq!(reg.parked_with_tag("/r/x"), vec![a, b]);
+        assert_eq!(reg.parked_with_tag("/r/x-2"), vec![prefix]);
         // Parked sessions stay out of `list`.
         let ids: Vec<SessionId> = reg.list().iter().map(|s| s.id).collect();
         assert_eq!(ids, vec![live]);

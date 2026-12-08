@@ -1217,6 +1217,29 @@ impl Registry {
         Ok(info)
     }
 
+    /// Legacy `ClientMsg::ListParked`: parked sessions tagged `tag`, ascending, those waiting
+    /// for their deadline and those parked ones whose kill is under way, as the dev builds that
+    /// sent it answered. Not every session of the tag: see [`Registry::tagged`].
+    pub fn parked_with_tag(&self, tag: &str) -> Vec<SessionId> {
+        let inner = lock(&self.inner);
+        let mut ids: Vec<SessionId> = inner
+            .parked
+            .ids()
+            .into_iter()
+            .filter(|&id| inner.parked.get(id).is_some_and(|e| e.tag == tag))
+            .chain(
+                inner
+                    .terminating
+                    .iter()
+                    .filter(|(_, t)| t.parked.is_some() && t.info.tag == tag)
+                    .map(|(id, _)| *id),
+            )
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Every session tagged `tag` (`ClientMsg::ListTagged`), ascending, read under one lock so
     /// none can move between kinds unseen: live ones, those parked for Undo Close (`list`
     /// leaves them out), those whose kill is under way (from live or parked: a kill of one

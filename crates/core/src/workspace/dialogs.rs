@@ -256,9 +256,11 @@ pub fn prepare_delete(
 /// returned and the delete must not go ahead. Returns every session stopped.
 ///
 /// The tagged list is asked for only after the live ones are stopped: a daemon built before
-/// `ListTagged` drops the connection on it, which must not fail those kills. Only a backend
-/// confirmed not to have the query (`TaggedError::Unsupported`) goes on as before, with the
-/// live ones; any other failure (no answer in time, a drop) stops the delete.
+/// `ListTagged` drops the connection on it, which must not fail those kills. Only a real
+/// answer lets the delete go on. Any failure (`UNKNOWN_REQUEST`, a drop, even twice, no answer
+/// in time, an older daemon) stops it with [`CANNOT_CHECK`]: it never falls back to the live
+/// `List`, which leaves out sessions parked for Undo Close. The app takes over an older daemon
+/// at launch, so this happens only when that upgrade failed.
 pub fn stop_worktree_sessions(
     backend: &dyn Backend,
     layout_ids: Vec<SessionId>,
@@ -267,17 +269,7 @@ pub fn stop_worktree_sessions(
     let tag = wt.to_string_lossy();
     let mut ids = with_tagged_sessions(backend, layout_ids, wt)?;
     all_stopped(kill_each(backend, &ids))?;
-    let tagged = match backend.tagged_sessions(&tag) {
-        Ok(tagged) => tagged,
-        Err(TaggedError::Unsupported) => {
-            eprintln!(
-                "22nd: the daemon cannot list sessions by tag; deleting {} with the live ones",
-                wt.display()
-            );
-            return Ok(ids);
-        }
-        Err(TaggedError::Other(e)) => return Err(cannot_check(e)),
-    };
+    let tagged = backend.tagged_sessions(&tag).map_err(cannot_check)?;
     let more: Vec<SessionId> = tagged.into_iter().filter(|id| !ids.contains(id)).collect();
     all_stopped(kill_each(backend, &more))?;
     ids.extend(more);
@@ -288,15 +280,18 @@ pub fn stop_worktree_sessions(
             "A terminal was opened in this worktree while it was being deleted; nothing was \
              deleted. Try again. (sessions {left:?})"
         )),
-        Err(TaggedError::Unsupported) => Err(cannot_check("the daemon changed")),
-        Err(TaggedError::Other(e)) => Err(cannot_check(e)),
+        Err(e) => Err(cannot_check(e)),
     }
 }
 
-fn cannot_check(e: impl std::fmt::Display) -> String {
-    format!(
-        "Could not check the terminals kept for Undo Close; nothing was deleted. Try again. ({e:#})"
-    )
+/// The start of the error when the daemon cannot confirm a worktree's full list of terminals
+/// (see [`stop_worktree_sessions`]). The live ones were stopped before it was asked.
+pub const CANNOT_CHECK: &str = "This daemon cannot list the worktree's terminals; nothing was \
+     deleted, but its open terminals may already have been stopped. Quit and reopen 22nd to \
+     update the daemon, then try again.";
+
+fn cannot_check(e: TaggedError) -> String {
+    format!("{CANNOT_CHECK} ({e})")
 }
 
 /// `Err` naming every kill that failed.
@@ -915,9 +910,9 @@ mod tests {
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 
-    /// The daemon does not answer the tagged list in time (or the connection drops and is
-    /// not confirmed as an older daemon): a parked terminal may still run there, so nothing
-    /// is deleted and git never runs.
+    /// The daemon does not answer the tagged list in time (or the connection drops, even
+    /// twice): a parked terminal may still run there, so nothing is deleted and git never
+    /// runs. The message says the live terminals may already be stopped.
     #[test]
     fn delete_aborts_when_the_tagged_list_times_out() {
         let log = CallLog::default();
@@ -940,11 +935,10 @@ mod tests {
             &expect_x(),
         )
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Could not check the terminals kept for Undo Close; nothing was deleted"),
-            "{err}"
-        );
+        let err = err.to_string();
+        assert!(err.starts_with(CANNOT_CHECK), "{err}");
+        assert!(err.contains("nothing was deleted"), "{err}");
+        assert!(err.contains("may already have been stopped"), "{err}");
         assert!(
             !lock(&log).iter().any(|c| matches!(c, Call::Other(_))),
             "git ran"
@@ -982,10 +976,12 @@ mod tests {
         assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
     }
 
-    /// A daemon confirmed older than `ListTagged` (`Unsupported`): the delete goes on as
-    /// before, with the live sessions it lists.
+    /// A daemon that cannot answer `ListTagged` (`Unsupported`: it answered
+    /// `UNKNOWN_REQUEST`, it is older) never lets the delete fall back to `List`: the live
+    /// sessions are stopped first, as always, then the delete aborts and git never runs, so
+    /// a parked terminal cannot outlive its directory.
     #[test]
-    fn delete_goes_on_when_the_tagged_list_is_unsupported() {
+    fn delete_aborts_when_the_tagged_list_is_unsupported() {
         let log = CallLog::default();
         let backend = FakeBackend::with_log(Arc::clone(&log));
         let ws = two_worktrees(&log);
@@ -997,9 +993,7 @@ mod tests {
             .unwrap();
         *lock(&backend.tagged_unsupported) = true;
         let mut layout = LayoutFile::default();
-        let ids = prepare_delete(&backend, &mut layout, Path::new("/r/app-x")).unwrap();
-        assert_eq!(ids, vec![live]);
-        delete_worktree_flow(
+        let err = delete_worktree_flow(
             &backend,
             &ws,
             &mut layout,
@@ -1007,9 +1001,18 @@ mod tests {
             Path::new("/r/app-x"),
             &expect_x(),
         )
-        .unwrap();
-        assert!(!lock(&log).contains(&Call::Kill(parked)));
-        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 1);
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with(CANNOT_CHECK), "{err}");
+        let calls = lock(&log).clone();
+        assert!(calls.contains(&Call::Kill(live)), "the live one first");
+        assert!(!calls.contains(&Call::Kill(parked)));
+        assert!(
+            !calls.iter().any(|c| matches!(c, Call::Other(_))),
+            "git ran"
+        );
+        assert_eq!(ws.worktrees(Path::new("/r/app")).unwrap().len(), 2);
+        assert_eq!(*lock(&backend.tagged_asked), vec!["/r/app-x".to_owned()]);
     }
 
     #[test]

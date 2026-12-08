@@ -867,11 +867,27 @@ fn parked_sessions_listed_by_tag_for_another_client() {
     assert!(!pid_alive(pid), "the parked process outlived its kill");
     assert!(ask(&mut b, "/r/app-x").is_empty());
     assert_eq!(ask(&mut b, "/r/app-y"), vec![other]);
+    // A live session of the tag is in `TaggedList`; the legacy `ListParked` (dev builds of one
+    // day) is still answered as they did, with `ParkedList` and the parked ones only.
+    let live = b.spawn(spec("/bin/sleep", &["1000"], "/r/app-y"), SIZE);
+    assert_eq!(ask(&mut b, "/r/app-y"), vec![other, live]);
+    let req = b.req();
+    b.send(ClientMsg::ListParked {
+        req,
+        tag: "/r/app-y".into(),
+    });
+    let parked = b.wait_for("ParkedList", |m| match m {
+        DaemonMsg::ParkedList { req: r, ids } if *r == req => Some(ids.clone()),
+        DaemonMsg::TaggedList { req: r, .. } if *r == req => panic!("TaggedList for ListParked"),
+        _ => None,
+    });
+    assert_eq!(parked, vec![other]);
     b.send(ClientMsg::Kill { session: other });
+    b.send(ClientMsg::Kill { session: live });
 }
 
 /// A client frame the daemon cannot decode (a request appended after it was built) is skipped,
-/// not fatal: an appended variant (index 19 and up, `req` first) is answered
+/// not fatal: an appended variant (index 20 and up, `req` first) is answered
 /// `Error { req, UNKNOWN_REQUEST }`; a known variant with broken fields gets no answer. The
 /// connection stays open either way.
 #[test]

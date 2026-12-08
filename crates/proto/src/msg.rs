@@ -64,9 +64,10 @@ pub use crate::hook::{HookReportBody, HookToken};
 ///    `Error`), `ClientMsg::JumpPrompt`, and `DaemonMsg::Report` / `Notice` (program status,
 ///    cwd and terminal notifications), and `ClientMsg::HookReport` (a first frame in place of
 ///    `Hello`, from an agent hook), `DaemonMsg::Ports` (listening ports, the ports chip),
-///    `DaemonMsg::Resume` (the session's agent conversation, F1), and `ClientMsg::ListTagged`
-///    (answered by `DaemonMsg::TaggedList`: every session of a worktree being deleted). Nothing
-///    reachable from `HandoffMsg` changed.
+///    `DaemonMsg::Resume` (the session's agent conversation, F1), `ClientMsg::ListParked`
+///    (legacy, answered by `DaemonMsg::ParkedList`: parked sessions only, from dev builds of
+///    one day) and `ClientMsg::ListTagged` (answered by `DaemonMsg::TaggedList`: every session
+///    of a worktree being deleted). Nothing reachable from `HandoffMsg` changed.
 pub const PROTOCOL_VERSION: u32 = 7;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
@@ -90,7 +91,7 @@ pub fn no_such_session(id: SessionId) -> String {
 pub const DAEMON_DRAINING: &str = "the daemon is being upgraded; try again in a moment";
 
 /// `ClientMsg` variants this build knows (the last index + 1). See the module docs.
-pub const CLIENT_MSG_VARIANTS: u32 = 19;
+pub const CLIENT_MSG_VARIANTS: u32 = 20;
 
 /// The `DaemonMsg::Error` message for a client frame the daemon could not decode (a request
 /// appended after it was built). The connection stays open.
@@ -275,12 +276,20 @@ pub enum ClientMsg {
         token: HookToken,
         report: HookReportBody,
     },
+    /// Legacy: parked sessions tagged `tag` only, answered by `DaemonMsg::ParkedList`. Dev
+    /// builds of one day (230733b..efe65cd) sent and answered it; it stays decodable and
+    /// answered as they did. A client never takes its answer as every session of the tag:
+    /// it leaves out live and exiting ones. Use `ListTagged`.
+    ListParked {
+        req: u32,
+        tag: String,
+    },
     /// Every session tagged `tag`, read under one registry lock: live, parked for Undo Close
     /// (by any client, also an app run that has quit since: `List` leaves those out) and being
     /// killed (a kill of one waits for that kill). Deleting a worktree stops these, then asks
-    /// again to confirm none is left. Answered by `DaemonMsg::TaggedList`. Appended in 7: a
-    /// daemon built before it cannot decode it and closes the connection; only a daemon
-    /// confirmed that old (same pid and epoch drop it twice) lets a client fall back to `List`.
+    /// again to confirm none is left. Answered by `DaemonMsg::TaggedList`. Appended in 7: an
+    /// older daemon answers `Error { UNKNOWN_REQUEST }` or closes the connection on it, and a
+    /// client then does not delete (it never falls back to `List`).
     ListTagged {
         req: u32,
         tag: String,
@@ -384,6 +393,12 @@ pub enum DaemonMsg {
     Resume {
         session: SessionId,
         resume: Option<crate::ResumeRef>,
+    },
+    /// Legacy answer to `ListParked`: the parked sessions with that tag only, ascending. Never
+    /// the full list of a worktree's sessions.
+    ParkedList {
+        req: u32,
+        ids: Vec<SessionId>,
     },
     /// Answer to `ListTagged`: every session with that tag (live, parked, being killed),
     /// ascending. Appended in 7.
@@ -552,6 +567,11 @@ impl fmt::Debug for ClientMsg {
                 .debug_struct("HookReport")
                 .field("token", token)
                 .field("report", report)
+                .finish(),
+            ClientMsg::ListParked { req, tag } => f
+                .debug_struct("ListParked")
+                .field("req", req)
+                .field("tag", tag)
                 .finish(),
             ClientMsg::ListTagged { req, tag } => f
                 .debug_struct("ListTagged")
