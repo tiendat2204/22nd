@@ -162,7 +162,8 @@ fn new_tab_and_worktree_switch() {
 
 #[test]
 fn groups_survive_a_restart_and_their_sessions_reattach() {
-    let mut h = Harness::new();
+    // Above keeps groups; Left flattens them (Rex tabs G20, `tests/rex_tabs.rs`).
+    let mut h = Harness::with_bars();
     let path = h.paths().layout();
     let backend = h.backend();
     let mut layout = LayoutFile {
@@ -332,7 +333,8 @@ fn gpui_saved_layout_round_trips_through_core() {
         "/../core/tests/fixtures/layout-v2.json"
     ))
     .unwrap();
-    let mut h = Harness::new();
+    // Above keeps groups (Left would flatten them: Rex tabs G20).
+    let mut h = Harness::with_bars();
     let path = h.paths().layout();
     std::fs::write(&path, &fixture).unwrap();
     let backend = h.backend();

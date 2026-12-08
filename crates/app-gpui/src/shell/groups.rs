@@ -11,8 +11,10 @@
 //! `.cached()`, a reused frame would leave the cache stale. Keep the shell uncached, or move
 //! the writes to a prepaint that runs every frame.
 //!
-//! **Rex layout (Rex UI G1 / G2 / G14):** with the tabs Left or Right (the sidebar layout) no
-//! group draws a tab bar: the tabs are the sidebar's rows. On the Mac there is no title strip
+//! **Rex layout (Rex UI G1 / G2 / G14 / G20):** with the tabs Left or Right (the sidebar
+//! layout) no group draws a tab bar: the tabs are the sidebar's rows. A worktree has one tab
+//! list there (Rex tabs, `workspace::rex_tabs`): one region shows the selected tab, never one
+//! per saved group, and no group divider is drawn. On the Mac there is no title strip
 //! either: the main column runs from the window top, the title cell (traffic lights, toggle,
 //! eye / ⌘ / +) lives only over the sidebar, and the panes are cards
 //! [`CARD_MARGIN`] inside the column ([`CARD_GUTTER`] at the left while the sidebar is
@@ -276,6 +278,9 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     core.frame_mut().groups_area = column;
 
     let (rects, n) = match &wt {
+        // Rex tabs (G20, §11.3): one tab list per worktree, so one terminal region. The core
+        // flattens saved groups on its tick; until it has, only the focused group draws.
+        Some(wt) if rex => (vec![(wt.focused_group().id, column)], 1),
         Some(wt) => (wt.rects(column), wt.group_count()),
         None => (vec![(GroupId(1), column)], 1),
     };
@@ -399,6 +404,7 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     cache.pane_areas = groups.iter().map(|g| (g.id, g.area)).collect();
     let dividers = wt
         .as_ref()
+        .filter(|_| !rex)
         .map(|wt| {
             wt.dividers(column)
                 .into_iter()

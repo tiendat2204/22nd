@@ -400,7 +400,8 @@ fn text_committed_as_the_find_bar_closes_stays_out_of_the_shell() {
 /// pane's find field is clicked. That pane takes the focus and its field the keys.
 #[test]
 fn clicking_the_find_field_of_an_unfocused_pane_focuses_that_pane() {
-    let mut h = Harness::new();
+    // Two groups: Above (Left keeps one tab list, Rex tabs G20).
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitGroupRight);
     h.wait_core("the second group's shell", |c| c.pending_spawns.is_empty());
@@ -518,7 +519,8 @@ fn a_bar_on_a_tab_switched_away_and_back_gets_its_field_back() {
 /// as a click on its field does.
 #[test]
 fn clicking_a_button_on_an_unfocused_panes_bar_focuses_that_pane() {
-    let mut h = Harness::new();
+    // Two groups: Above (Left keeps one tab list, Rex tabs G20).
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitGroupRight);
     h.wait_core("the second group's shell", |c| c.pending_spawns.is_empty());

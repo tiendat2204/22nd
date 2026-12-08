@@ -202,6 +202,8 @@ pub enum SidebarAction {
     OpenSettingsPopover,
     /// The footer ? button.
     Help,
+    /// Rex tabs: close every tab of a worktree (Rex's session "Close"); the worktree stays.
+    CloseWorktreeTabs(PathBuf),
 }
 
 /// Two-digit, zero-padded count (`03`, `12`, `128`).

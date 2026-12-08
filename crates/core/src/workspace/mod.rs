@@ -19,6 +19,7 @@ pub mod quick;
 pub mod rebuild;
 pub mod rename;
 pub mod resume;
+pub mod rex_tabs;
 pub mod sessions;
 pub mod snapshot;
 pub mod spawn;

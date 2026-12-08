@@ -53,6 +53,11 @@ pub struct Features {
     /// picker) instead of opening the path band; the palette's Add repo by path… opens the
     /// band. Picked folders go through [`crate::workspace::WorkspaceCore::add_picked_repos`].
     pub folder_picker: bool,
+    /// Rex tabs (Rex UI G18 / G20): closing a worktree's last tab jumps back to the tab viewed
+    /// before (the R7 focus history), a selected tab or worktree that disappears falls back
+    /// to the previous one, and in the sidebar layout (tabs Left / Right) each worktree has
+    /// one tab list: saved tab groups are flattened and nothing makes new ones.
+    pub rex_tabs: bool,
 }
 
 impl Features {
@@ -77,6 +82,7 @@ impl Features {
         standard_chords: false,
         autobalance_splits: false,
         folder_picker: false,
+        rex_tabs: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -100,6 +106,7 @@ impl Features {
         standard_chords: true,
         autobalance_splits: true,
         folder_picker: true,
+        rex_tabs: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
