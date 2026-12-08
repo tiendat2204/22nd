@@ -543,8 +543,8 @@ fn a_band_in_the_settings_window_leaves_the_main_keyboard_alone() {
     let before = writes(&h);
     h.type_text("x");
     assert!(writes(&h) > before, "typing reaches the terminal");
-    h.keys("cmd-t");
-    assert!(h.core(|c| c.launcher.is_some()), "⌘T works");
+    h.keys("cmd-shift-p");
+    assert!(h.core(|c| c.launcher.is_some()), "⇧⌘P works");
     assert!(h.core(|c| c.accounts.has_dialog()), "the band stays open");
 }
 

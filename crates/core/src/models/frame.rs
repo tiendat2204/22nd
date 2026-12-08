@@ -237,8 +237,13 @@ pub fn title_tools_rects(cell: Rect, lights_room: f32) -> Option<[Rect; 3]> {
 
 /// The toggle's hover tooltip.
 pub fn toggle_tooltip(p: Platform, sidebar_hidden: bool) -> String {
+    toggle_tooltip_with(sidebar_hidden, hint(p, Command::ToggleSidebar))
+}
+
+/// [`toggle_tooltip`] with the shortcut text `key` (the gpui app's effective chord, ⌘/).
+pub fn toggle_tooltip_with(sidebar_hidden: bool, key: &str) -> String {
     let verb = if sidebar_hidden { "Show" } else { "Hide" };
-    format!("{verb} sidebar {}", hint(p, Command::ToggleSidebar))
+    format!("{verb} sidebar {key}")
 }
 
 #[cfg(test)]

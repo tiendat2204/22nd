@@ -1685,3 +1685,179 @@ fn new_tab_inherits_the_focused_pane_cwd() {
         assert_eq!(g.active + 1, g.tabs.len(), "the last tab, selected");
     }
 }
+
+// Rex batch 2 (G15, G17): ⌘K's worktree picker and ⇧⌘S's toolbar layout.
+
+/// G15 (Rex's ⌘K Change Session…): Change Worktree opens the launcher as a picker that
+/// lists the worktrees in sidebar order, each followed by its tabs, the current one marked
+/// and highlighted, New worktree last. Picking a worktree selects it; picking a tab shows it;
+/// its chord again closes it. Without the gpui features it does nothing.
+#[test]
+fn change_worktree_picks_a_worktree_and_a_tab() {
+    use crate::launcher::{CURRENT_MARK, NEW_WORKTREE_LABEL};
+    let mut r = Rig::new();
+    assert_eq!(r.run(Command::ChangeWorktree), Effects::default());
+    assert!(r.core.launcher.is_none(), "egui: no picker");
+    r.core.set_features(crate::features::Features::GPUI);
+    r.run(Command::NewTab);
+    let app = r.core.layout.selected.clone().unwrap();
+    r.select("/r/app-x");
+    let x = r.core.layout.selected.clone().unwrap();
+    let x_pane = r.wt().tabs().next().unwrap().leaves()[0].0;
+
+    let fx = r.core.run_shortcut(Command::ChangeWorktree);
+    assert!(fx.open_launcher);
+    assert!(r.core.launcher.as_ref().unwrap().is_picker());
+    let rows = r.core.launcher_rows();
+    // Sidebar order, each worktree then its tabs.
+    let order = r.core.worktree_order();
+    let wts: Vec<&Target> = rows
+        .iter()
+        .map(|row| &row.entry.target)
+        .filter(|t| matches!(t, Target::Worktree(_)))
+        .collect();
+    let want: Vec<Target> = order.iter().cloned().map(Target::Worktree).collect();
+    assert_eq!(wts, want.iter().collect::<Vec<_>>());
+    let mut owner = None;
+    for row in &rows {
+        match &row.entry.target {
+            Target::Worktree(p) => owner = Some(p.clone()),
+            Target::Tab { worktree, .. } => assert_eq!(Some(worktree), owner.as_ref()),
+            Target::Command(Command::NewWorktree) => {}
+            t => panic!("{t:?} in the picker"),
+        }
+    }
+    let tabs_of = |p: &Path| {
+        rows.iter()
+            .filter(|r| matches!(&r.entry.target, Target::Tab { worktree, .. } if worktree == p))
+            .count()
+    };
+    assert_eq!(tabs_of(&app), 2);
+    assert_eq!(tabs_of(&x), 1);
+    let last = rows.last().unwrap();
+    assert_eq!(last.entry.target, Target::Command(Command::NewWorktree));
+    assert_eq!(last.entry.label, NEW_WORKTREE_LABEL);
+    assert_eq!(last.entry.hint, "⌘N");
+    // The current worktree is marked and highlighted.
+    let at = |rows: &[crate::launcher::Row], t: &Target| {
+        rows.iter().position(|r| &r.entry.target == t).unwrap()
+    };
+    let cur = at(&rows, &Target::Worktree(x.clone()));
+    assert_eq!(rows[cur].entry.hint, CURRENT_MARK);
+    assert_eq!(
+        rows[at(&rows, &Target::Worktree(app.clone()))].entry.hint,
+        ""
+    );
+    r.core.launcher_set_query("");
+    r.core.launcher_key(LauncherKey::Tab, true);
+    assert_eq!(r.core.launcher.as_ref().unwrap().selected(), cur);
+
+    // Pick the other worktree.
+    let i = at(&rows, &Target::Worktree(app.clone()));
+    r.core.launcher.as_mut().unwrap().select(i);
+    r.core.launcher_accept();
+    assert!(r.core.launcher.is_none());
+    assert_eq!(r.core.layout.selected.as_ref(), Some(&app));
+
+    // Reopen it and pick a tab of the other worktree.
+    r.core.run_shortcut(Command::ChangeWorktree);
+    let rows = r.core.launcher_rows();
+    let tab = Target::Tab {
+        worktree: x.clone(),
+        pane: x_pane,
+    };
+    let i = at(&rows, &tab);
+    r.core.launcher.as_mut().unwrap().select(i);
+    r.core.launcher_accept();
+    assert_eq!(r.core.layout.selected.as_ref(), Some(&x));
+    assert_eq!(r.wt().active_tab().unwrap().leaves()[0].0, x_pane);
+
+    // Its chord again closes it; the palette's too.
+    r.core.run_shortcut(Command::ChangeWorktree);
+    assert!(r.core.launcher.is_some());
+    r.core.run_shortcut(Command::ChangeWorktree);
+    assert!(r.core.launcher.is_none());
+    r.core.run_shortcut(Command::ChangeWorktree);
+    r.core.run_shortcut(Command::OpenLauncher);
+    assert!(r.core.launcher.is_none());
+    // The palette is no picker.
+    r.core.run_shortcut(Command::OpenLauncher);
+    assert!(!r.core.launcher.as_ref().unwrap().is_picker());
+}
+
+/// G15: the picker filters by name and keeps its order; a query nothing matches leaves New
+/// worktree, which Enter runs ("Filter or create…").
+#[test]
+fn change_worktree_filters_and_offers_new_worktree() {
+    let mut r = Rig::new();
+    r.core.set_features(crate::features::Features::GPUI);
+    r.run(Command::ChangeWorktree);
+    let all = r.core.launcher_rows();
+    // A worktree's own name finds it, ahead of New worktree.
+    let name = all
+        .iter()
+        .find(|r| matches!(r.entry.target, Target::Worktree(_)))
+        .map(|r| r.entry.label.clone())
+        .unwrap();
+    r.core.launcher_set_query(&name);
+    let rows = r.core.launcher_rows();
+    assert!(rows.len() >= 2 && rows.len() <= all.len(), "{rows:?}");
+    let picked = r.core.launcher.as_ref().unwrap().selected();
+    assert!(
+        matches!(rows[picked].entry.target, Target::Worktree(_)),
+        "{:?}",
+        rows[picked]
+    );
+    assert_eq!(
+        rows.last().unwrap().entry.target,
+        Target::Command(Command::NewWorktree)
+    );
+    r.core.launcher_set_query("qqqzzz");
+    let rows = r.core.launcher_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].entry.target, Target::Command(Command::NewWorktree));
+    r.core.launcher_accept();
+    assert!(r.core.launcher.is_none());
+    assert!(r.core.dialog.is_some(), "New worktree's band");
+}
+
+/// G17 (Rex's ⇧⌘S Toggle Toolbar Layout): the sidebar layout and the horizontal tabs swap,
+/// and the choice is saved to `settings.json`. Without the gpui features it does nothing.
+#[test]
+fn toggle_toolbar_layout_swaps_and_persists() {
+    use crate::prefs::settings::TabBarPosition;
+    let mut r = Rig::new();
+    let root = r.core.settings_root.clone().expect("rig root");
+    lock_settings(&r.core.settings).tab_bar_position = TabBarPosition::Left;
+    let fx = r.run(Command::ToggleToolbarLayout);
+    assert!(!fx.settings_touched, "egui: nothing");
+    assert_eq!(
+        lock_settings(&r.core.settings).tab_bar_position,
+        TabBarPosition::Left
+    );
+    r.core.set_features(crate::features::Features::GPUI);
+    let fx = r.run(Command::ToggleToolbarLayout);
+    assert!(fx.settings_touched && fx.repaint);
+    assert_eq!(r.core.prefs.tab_bar_position, TabBarPosition::Above);
+    assert!(r.core.settings_changed_at.is_some(), "a save is pending");
+    r.core.save_settings_now();
+    assert_eq!(
+        Settings::load(&root).tab_bar_position,
+        TabBarPosition::Above
+    );
+    r.run(Command::ToggleToolbarLayout);
+    assert_eq!(r.core.prefs.tab_bar_position, TabBarPosition::Left);
+    r.core.save_settings_now();
+    assert_eq!(Settings::load(&root).tab_bar_position, TabBarPosition::Left);
+    // Right is a sidebar-side layout too; Below a horizontal one.
+    lock_settings(&r.core.settings).tab_bar_position = TabBarPosition::Right;
+    r.run(Command::ToggleToolbarLayout);
+    assert_eq!(r.core.prefs.tab_bar_position, TabBarPosition::Above);
+    lock_settings(&r.core.settings).tab_bar_position = TabBarPosition::Below;
+    r.run(Command::ToggleToolbarLayout);
+    assert_eq!(r.core.prefs.tab_bar_position, TabBarPosition::Left);
+    // It works while CHANGES shows, and leaves it open.
+    r.run(Command::ToggleChanges);
+    r.run(Command::ToggleToolbarLayout);
+    assert!(r.core.changes.is_some());
+}

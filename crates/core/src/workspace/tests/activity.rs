@@ -30,6 +30,11 @@ fn tick_away(r: &mut Rig) {
     r.core.tick(Instant::now(), false);
 }
 
+/// Tick with the window focused (the focused pane and the Activity list are watched).
+fn tick_here(r: &mut Rig) {
+    r.core.tick(Instant::now(), true);
+}
+
 /// `/r/app`'s shell `a` blocked ("Allow Bash?"), `/r/app-x`'s shell `b` working (selected),
 /// every gpui feature on.
 fn two_worktrees() -> (Rig, SessionId, SessionId) {
@@ -259,6 +264,8 @@ fn activity_dot_clears_once_seen_and_returns_on_a_new_status() {
     assert!(r.core.activity_dot(), "a blocked pane nobody looked at");
     r.select("/r/app");
     assert_eq!(focused(&r).1, a);
+    // Seen only with the window focused (Codex #5).
+    tick_here(&mut r);
     assert!(!r.core.activity_dot(), "seen while focused");
     r.select("/r/app-x");
     assert!(!r.core.activity_dot(), "still seen after the focus left");
@@ -281,6 +288,7 @@ fn activity_dot_clears_while_the_list_shows() {
     tick_away(&mut r);
     assert!(r.core.activity_dot());
     r.core.toggle_activity();
+    tick_here(&mut r);
     assert!(!r.core.activity_dot(), "listed");
     r.core.leave_activity();
     assert!(!r.core.activity_dot(), "seen in the list");
@@ -306,4 +314,28 @@ fn activity_dot_counts_done_skips_muted_and_needs_the_feature() {
     r.run(Command::MuteTab);
     r.core.set_features(crate::features::Features::NONE);
     assert!(!r.core.activity_dot(), "no Activity, no dot");
+}
+
+/// Codex #5: a status counts as seen only while the 22nd window has the keyboard. With the
+/// window in the background, a new Blocked or Error in the selected, focused pane (and an item
+/// in the open Activity list) stays unseen, so the eye gets its dot; it clears once the window
+/// is focused again.
+#[test]
+fn activity_dot_needs_the_window_focused() {
+    let (mut r, a, _b) = two_worktrees();
+    r.select("/r/app");
+    assert_eq!(focused(&r).1, a);
+    // The window is in the background (`two_worktrees` ticked away): not watched.
+    assert!(r.core.activity_dot(), "focused pane, window not focused");
+    r.backend
+        .set_report(a, report(ProgramState::Error, Some("boom")));
+    tick_away(&mut r);
+    assert!(r.core.activity_dot(), "a new Error while away");
+    // The Activity list showing in a background window does not see it either.
+    r.core.toggle_activity();
+    assert!(r.core.activity_dot(), "listed, window not focused");
+    r.core.leave_activity();
+    // The window comes back: the focused pane's Error is seen.
+    tick_here(&mut r);
+    assert!(!r.core.activity_dot(), "seen once the window is focused");
 }

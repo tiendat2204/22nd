@@ -22,9 +22,10 @@ use gpui::{
 };
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::geom::{pos2, vec2, Rect};
+// Rex keys (batch 2): the gpui bars name ⇧⌘P for the launcher, not egui's ⌘T.
 use twenty2nd_core::models::controls::{
-    bar_tools, close_action, new_tab_tool, spec, Action, Tool, Variant, CLOSE_TAB_TIP,
-    GROUP_MENU_TIP, NEW_TAB_TIP,
+    close_action, palette_bar_tools as bar_tools, palette_new_tab_tool as new_tab_tool, spec,
+    Action, Tool, Variant, CLOSE_TAB_TIP, GROUP_MENU_TIP, PALETTE_NEW_TAB_TIP as NEW_TAB_TIP,
 };
 use twenty2nd_core::models::measure::{fit_width, Measure, TextStyle};
 use twenty2nd_core::models::tabs::{

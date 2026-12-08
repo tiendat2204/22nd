@@ -57,7 +57,7 @@ use twenty2nd_core::geom::{pos2, vec2, Pos2, Rect};
 use twenty2nd_core::models::clock::now_unix;
 use twenty2nd_core::models::diff::DiffState;
 use twenty2nd_core::models::frame::{
-    toggle_rect, toggle_slot_room, toggle_tooltip, PLACED_LIGHTS_ROOM,
+    toggle_rect, toggle_slot_room, toggle_tooltip_with, PLACED_LIGHTS_ROOM,
 };
 use twenty2nd_core::models::group_geom::GroupGeom;
 use twenty2nd_core::models::sidebar::{footer_buttons, side_regions, SidebarAction};
@@ -368,6 +368,10 @@ pub fn fires_once(c: Command) -> bool {
             | Command::CopyMode
             // G5: a held ⌃⌘F would flip full screen in and out.
             | Command::ToggleFullScreen
+            // Rex keys: a held ⌘K would open and close the picker, a held ⇧⌘S flip the
+            // layout back and forth.
+            | Command::ChangeWorktree
+            | Command::ToggleToolbarLayout
     )
 }
 
@@ -1258,7 +1262,11 @@ impl Shell {
             self.platform,
             PLACED_LIGHTS_ROOM,
         ));
-        let tip = toggle_tooltip(self.platform, hidden);
+        // Rex keys: the effective chord (⌘/ by default).
+        let key = self
+            .core
+            .with(|c| c.keymap.hint(self.platform, Command::ToggleSidebar));
+        let tip = toggle_tooltip_with(hidden, &key);
         // Rex layout (G2): with the sidebar hidden the cell floats over the top-left pane
         // (no fill, no rules); with it shown the cell is the sidebar's top, with no rule under.
         let floating = layout.rex_frame && hidden;

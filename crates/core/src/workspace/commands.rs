@@ -178,7 +178,9 @@ impl WorkspaceCore {
                 | Command::ToggleSidebarTabs
                 | Command::ToggleQuickTerminal
                 | Command::ResetFontSize
-                | Command::ToggleFullScreen => {}
+                | Command::ToggleFullScreen
+                | Command::ChangeWorktree
+                | Command::ToggleToolbarLayout => {}
                 _ => self.close_changes(),
             }
         }
@@ -188,6 +190,11 @@ impl WorkspaceCore {
                 self.open_launcher(None);
                 fx.open_launcher = self.launcher.is_some();
             }
+            Command::ChangeWorktree => {
+                self.open_picker();
+                fx.open_launcher = self.launcher.is_some();
+            }
+            Command::ToggleToolbarLayout => fx.merge(self.toggle_toolbar_layout()),
             Command::NewClaudeTab => self.launch_agent(Tool::Claude, None),
             Command::NewCodexTab => self.launch_agent(Tool::Codex, None),
             Command::CloseTab => self.request_close_tab(None),
@@ -383,7 +390,8 @@ impl WorkspaceCore {
 
     /// An app shortcut pressed in the window: run it unless the daemon's epoch is unknown
     /// (only Settings and the font size name no session) or the launcher is open (it keeps
-    /// the keys: ⌘T / ⌘K close it, the rest do nothing).
+    /// the keys: the palette's chord (⇧⌘P) and the picker's (⌘K) close it, the rest do
+    /// nothing).
     pub fn run_shortcut(&mut self, command: Command) -> Effects {
         // Settings, the font size and the debug report name no session: they work while
         // reconnecting.
@@ -397,12 +405,13 @@ impl WorkspaceCore {
                 | Command::ToggleSidebarTabs
                 | Command::ResetFontSize
                 | Command::ToggleFullScreen
+                | Command::ToggleToolbarLayout
         );
         if self.epoch_pending && !sessionless {
             return Effects::default();
         }
         if self.launcher.is_some() {
-            if command == Command::OpenLauncher {
+            if matches!(command, Command::OpenLauncher | Command::ChangeWorktree) {
                 self.launcher = None;
             }
             return Effects::default();
@@ -418,6 +427,35 @@ impl WorkspaceCore {
         let (group, anchor) = self.launcher_anchor(group);
         self.launcher_group = group;
         self.launcher = Some(Launcher::new(anchor));
+    }
+
+    /// Open the launcher as the worktree picker (⌘K, Rex's Change Session…, G15), where the
+    /// launcher would hang.
+    pub fn open_picker(&mut self) {
+        if self.epoch_pending {
+            return;
+        }
+        let (group, anchor) = self.launcher_anchor(None);
+        self.launcher_group = group;
+        self.launcher = Some(Launcher::picker(anchor));
+        // The highlight starts on the current worktree (the best row of the empty query).
+        let rows = self.launcher_rows();
+        if let Some(l) = &mut self.launcher {
+            l.select(launcher::best(&rows));
+        }
+    }
+
+    /// Rex's Toggle Toolbar Layout (⇧⌘S, G17): the sidebar layout (tabs Left or Right) goes
+    /// to the horizontal tabs (Above), anything else to the sidebar layout (Left), saved as
+    /// the Settings window would save it.
+    pub fn toggle_toolbar_layout(&mut self) -> Effects {
+        use crate::prefs::actions::{EnumValue, SettingAction};
+        let now = lock_settings(&self.settings).tab_bar_position;
+        let next = match now {
+            TabBarPosition::Left | TabBarPosition::Right => TabBarPosition::Above,
+            TabBarPosition::Above | TabBarPosition::Below => TabBarPosition::Left,
+        };
+        self.apply_setting(SettingAction::Set(EnumValue::TabBarPosition(next)))
     }
 
     /// Where the launcher for group `group` (default: the focused group) hangs, from last
@@ -508,6 +546,7 @@ impl WorkspaceCore {
             status_first: true,
             keymap: Some(Arc::clone(&self.keymap)),
             relabel,
+            picker: self.launcher.as_ref().is_some_and(|l| l.is_picker()),
         }
     }
 

@@ -1,4 +1,5 @@
-//! The quick-open launcher through the whole shell: it opens from ⌘T, ⌘K and the `+`, hangs
+//! The quick-open launcher through the whole shell: it opens from ⇧⌘P (Rex keys, batch 2;
+//! before: ⌘T and ⌘K), ⌘K as the worktree picker, and the `+`, hangs
 //! under the focused group, filters across worktrees, spawns in the focused group, runs agents
 //! with a chosen account and keeps every key out of the terminals. Twins of egui's
 //! `launcher_tests.rs` and `fix_tests.rs` (same names). Nothing here starts a real claude or
@@ -155,29 +156,41 @@ fn select(h: &mut Harness, path: &str) {
     h.settle();
 }
 
+/// Rex keys (batch 2): ⇧⌘P opens the palette (the full launcher), ⌘K the worktree picker;
+/// each chord toggles its own closed and closes the other; Esc closes; the `+` opens it hung
+/// under its plate. (Ported from ⌘T / ⌘K, which both opened the launcher.)
 #[test]
 fn cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it() {
     let mut h = bars_rig();
+    let picker = |h: &mut Harness| h.core(|c| c.launcher.as_ref().is_some_and(|l| l.is_picker()));
     assert!(!open(&mut h));
-    h.keys("cmd-t");
-    assert!(open(&mut h), "⌘T");
+    h.keys("cmd-shift-p");
+    assert!(open(&mut h), "⇧⌘P");
+    assert!(!picker(&mut h), "the palette");
     assert!(field_focused(&mut h), "the field has the keys");
     h.keys("escape");
     assert!(!open(&mut h), "Esc");
     h.keys("cmd-k");
     assert!(open(&mut h), "⌘K");
+    assert!(picker(&mut h), "the worktree picker");
+    assert!(field_focused(&mut h), "the picker's field has the keys");
     h.keys("escape");
     assert!(!open(&mut h));
-    // ⌘T and ⌘K toggle it closed; no new tab came of it.
-    h.keys("cmd-t");
-    h.keys("cmd-t");
-    assert!(!open(&mut h), "⌘T closes it");
+    // ⇧⌘P and ⌘K toggle it closed; no new tab came of it.
+    h.keys("cmd-shift-p");
+    h.keys("cmd-shift-p");
+    assert!(!open(&mut h), "⇧⌘P closes it");
     h.keys("cmd-k");
     h.keys("cmd-k");
     assert!(!open(&mut h), "⌘K closes it");
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.keys("cmd-k");
     assert!(!open(&mut h), "either closes it");
+    // ⌘T while it is open does nothing (the launcher keeps the keys).
+    h.keys("cmd-shift-p");
+    h.keys("cmd-t");
+    assert!(open(&mut h), "⌘T leaves it open");
+    h.keys("escape");
     // The `+`: opens it, hung under the plate, and a second click closes it.
     let p = plate(&mut h);
     h.click_rect(p);
@@ -200,7 +213,7 @@ fn cmd_t_hangs_under_the_focused_groups_plus() {
     let mut h = bars_rig();
     split_group(&mut h);
     let p = plate(&mut h);
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     let top = popup(&mut h);
     assert!(top.min.y >= p.max.y, "{top:?} vs {p:?}");
     // The right group's plus is near the screen edge: the popup stays on screen.
@@ -214,21 +227,21 @@ fn cmd_t_hangs_under_the_focused_groups_plus() {
 #[test]
 fn an_outside_click_and_a_dialog_close_it() {
     let mut h = rig();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(open(&mut h));
     h.click(700.0, 500.0);
     assert!(!open(&mut h), "outside click");
     // A click inside keeps it.
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     let r = popup(&mut h);
     h.click(r.center().x, r.min.y + 4.0);
     assert!(open(&mut h), "a click on the popup keeps it");
     h.keys("escape");
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.deactivate_window();
     assert!(!open(&mut h), "window lost focus");
     h.set_window_active(true);
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(open(&mut h));
     h.core_mut(|c| c.open_add_repo());
     assert!(!open(&mut h), "a dialog took the keyboard");
@@ -243,7 +256,7 @@ fn typing_filters_tabs_worktrees_and_commands_across_worktrees() {
     let session = focused_session(&mut h);
     set_agent(&mut h, session, AgentKind::Claude);
     select(&mut h, "/r/app");
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert_eq!(rows(&mut h).len(), 1, "empty query: quick open only");
     h.type_text("cla");
     let r = rows(&mut h);
@@ -258,13 +271,13 @@ fn typing_filters_tabs_worktrees_and_commands_across_worktrees() {
     assert!(matches!(selected_target(&mut h), Target::Tab { .. }));
     // Worktrees and commands are searched too.
     h.keys("escape");
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.type_text("x");
     assert!(rows(&mut h)
         .iter()
         .any(|r| r.section == Section::Worktrees && r.entry.label == "x"));
     h.keys("escape");
-    h.keys("cmd-k");
+    h.keys("cmd-shift-p");
     h.type_text("split group");
     assert!(rows(&mut h)
         .iter()
@@ -283,7 +296,7 @@ fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
     let focused = focused_group(&mut h);
     let (before_spawns, before_tabs) = (spawns(&h), tab_count(&mut h));
     let before_writes = writes(&h).len();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(matches!(
         selected_target(&mut h),
         Target::Quick(Quick::Terminal)
@@ -312,7 +325,7 @@ fn enter_on_terminal_spawns_one_shell_in_the_focused_group() {
 fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
     // Groups: Above (Left keeps one tab list, Rex tabs G20).
     let mut h = bars_rig();
-    h.keys("cmd-k");
+    h.keys("cmd-shift-p");
     // The query and Enter in one go, before anything is drawn: Enter acts on the rows
     // ranked for "split group", not on the empty query's Terminal row.
     h.with_window(|window, cx| {
@@ -330,7 +343,7 @@ fn enter_in_the_same_frame_as_typing_acts_on_the_new_rows() {
 #[test]
 fn only_installed_tools_are_offered() {
     let mut h = rig();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     let labels: Vec<String> = rows(&mut h).iter().map(|r| r.entry.label.clone()).collect();
     assert_eq!(labels, ["Terminal"]);
     // ⌘⌥T with Claude missing says so and starts nothing.
@@ -357,7 +370,7 @@ fn picking_a_tab_or_worktree_focuses_it() {
     h.command(Command::FocusPrevGroup);
     assert_ne!(focused_group(&mut h), right);
     select(&mut h, "/r/app");
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.type_text("zeta");
     assert!(matches!(selected_target(&mut h), Target::Tab { .. }));
     h.keys("enter");
@@ -366,24 +379,102 @@ fn picking_a_tab_or_worktree_focuses_it() {
     assert_eq!(focused_group(&mut h), right, "the group switched");
     assert_eq!(focused_session(&mut h), zeta);
     // A worktree row selects the worktree (typed query: its branch).
-    h.keys("cmd-k");
+    h.keys("cmd-shift-p");
     h.type_text("main");
     assert!(matches!(selected_target(&mut h), Target::Worktree(_)));
     h.keys("enter");
     assert_eq!(selected_wt(&mut h), Path::new("/r/app"));
     // A click on a row picks it too.
-    h.keys("cmd-k");
+    h.keys("cmd-shift-p");
     h.type_text("zeta");
     h.click_on("launcher-row-0");
     assert!(!open(&mut h));
     assert_eq!(selected_wt(&mut h), Path::new("/r/app-x"));
 }
 
+/// G15 (Rex's ⌘K Change Session…): ⌘K opens the launcher as the worktree picker: its field
+/// says "Filter or create…", no section captions, every worktree followed by its tabs, the
+/// current worktree marked ✓ and highlighted, New worktree ⌘N last. Typing a tab's name and
+/// Enter shows that tab (in the other worktree); typing a worktree's branch and Enter selects
+/// it; a click on a row picks it. No key reaches a PTY.
+#[test]
+fn cmd_k_picker_selects_a_worktree_and_a_tab() {
+    use twenty2nd_core::launcher::CURRENT_MARK;
+    let mut h = rig();
+    select(&mut h, "/r/app-x");
+    let zeta = focused_session(&mut h);
+    set_info(&mut h, zeta, |i| i.title = Some("zeta".into()));
+    select(&mut h, "/r/app");
+    let before = writes(&h);
+    h.keys("cmd-k");
+    assert!(open(&mut h));
+    assert!(h.core(|c| c.launcher.as_ref().unwrap().is_picker()));
+    assert!(field_focused(&mut h));
+    let shell = h.shell();
+    let l = h.read_entity(&shell, |s| s.launcher().clone());
+    let field = h.read_entity(&l, |l| l.field().clone());
+    let placeholder = h.read_entity(&field, |f| f.placeholder().to_owned());
+    assert_eq!(placeholder, twenty2nd_gpui::launcher::PICKER_PLACEHOLDER);
+    let rs = rows(&mut h);
+    for s in [Section::Worktrees, Section::Tabs, Section::Commands] {
+        assert!(
+            !h.has_element(format!("launcher-head-{}", s.title()).leak()),
+            "no {s:?} caption"
+        );
+    }
+    let wts: Vec<_> = rs
+        .iter()
+        .filter_map(|r| match &r.entry.target {
+            Target::Worktree(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wts, h.core(|c| c.worktree_order()), "sidebar order");
+    let cur = rs
+        .iter()
+        .position(|r| r.entry.target == Target::Worktree("/r/app".into()))
+        .unwrap();
+    assert_eq!(rs[cur].entry.hint, CURRENT_MARK);
+    assert!(
+        matches!(rs[cur + 1].entry.target, Target::Tab { ref worktree, .. } if worktree == Path::new("/r/app"))
+    );
+    assert_eq!(selected_target(&mut h), Target::Worktree("/r/app".into()));
+    assert_eq!(
+        rs.last().unwrap().entry.target,
+        Target::Command(Command::NewWorktree)
+    );
+    // A tab of the other worktree, by its name.
+    h.type_text("zeta");
+    assert!(matches!(selected_target(&mut h), Target::Tab { .. }));
+    h.keys("enter");
+    assert!(!open(&mut h));
+    assert_eq!(selected_wt(&mut h), Path::new("/r/app-x"));
+    assert_eq!(focused_session(&mut h), zeta);
+    // A worktree, by its branch.
+    h.keys("cmd-k");
+    h.type_text("main");
+    assert_eq!(selected_target(&mut h), Target::Worktree("/r/app".into()));
+    h.keys("enter");
+    assert_eq!(selected_wt(&mut h), Path::new("/r/app"));
+    // A click on a row picks it.
+    h.keys("cmd-k");
+    h.type_text("zeta");
+    let i = rows(&mut h)
+        .iter()
+        .position(|r| matches!(r.entry.target, Target::Tab { .. }))
+        .unwrap();
+    h.click_on(format!("launcher-row-{i}").leak());
+    assert!(!open(&mut h));
+    assert_eq!(selected_wt(&mut h), Path::new("/r/app-x"));
+    h.settle();
+    assert_eq!(writes(&h), before, "no key reached a PTY");
+}
+
 #[test]
 fn typing_never_reaches_the_pty_and_ime_works() {
     let mut h = rig();
     let mark = h.backend().calls().len();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.type_text("hello");
     // Telex: a composed character arrives as an IME commit.
     h.ime(&["e"], "\u{ea}");
@@ -415,7 +506,7 @@ fn a_composition_open_in_a_pane_ends_where_it_was_typed_when_the_launcher_opens(
     let mut h = rig();
     let id = focused_session(&mut h);
     h.ime_marks(&["vi", "vie"]);
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(open(&mut h));
     // The pane's word went out once, where it was typed; the field starts empty.
     let sent: Vec<u8> = writes(&h)
@@ -433,11 +524,11 @@ fn a_composition_open_in_a_pane_ends_where_it_was_typed_when_the_launcher_opens(
 fn held_launcher_and_agent_keys_fire_once() {
     let mut h = rig();
     // A press, then the key repeating: only the press counts (a repeat would close it).
-    h.hold("cmd-t", 1);
-    assert!(open(&mut h), "⌘T held opens it once");
+    h.hold("cmd-shift-p", 1);
+    assert!(open(&mut h), "⇧⌘P held opens it once");
     h.keys("escape");
     h.hold("cmd-k", 2);
-    assert!(open(&mut h), "⌘K held");
+    assert!(open(&mut h), "⌘K held opens the picker once");
     h.keys("escape");
     // Three panes; ⌘W held closes one.
     h.command(Command::SplitRight);
@@ -485,6 +576,8 @@ fn held_launcher_and_agent_keys_fire_once() {
         Command::ToggleActivity,
         Command::CopyMode,
         Command::ToggleFullScreen,
+        Command::ChangeWorktree,
+        Command::ToggleToolbarLayout,
     ] {
         assert!(twenty2nd_gpui::shell::fires_once(c), "{c:?}");
     }
@@ -494,7 +587,7 @@ fn held_launcher_and_agent_keys_fire_once() {
 #[test]
 fn no_repaint_loop_while_open() {
     let mut h = rig();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.type_text("spl");
     h.settle();
     h.settle();
@@ -586,7 +679,7 @@ mod accounts {
         let (_dir, mut h) = tools_rig();
         let before = tab_count(&mut h);
         let writes_before = writes(&h).len();
-        h.keys("cmd-t");
+        h.keys("cmd-shift-p");
         let labels: Vec<String> = rows(&mut h).iter().map(|r| r.entry.label.clone()).collect();
         assert_eq!(labels, ["Terminal", "Claude", "Codex"]);
         h.keys("down");
@@ -618,7 +711,7 @@ mod accounts {
         let got = h.core(|c| c.agent_accounts.get(id).cloned());
         assert_eq!(got, Some(Launched::Account(account("work"))));
         // ← closes the submenu, Esc the launcher; a click on `system` runs with it.
-        h.keys("cmd-t down right");
+        h.keys("cmd-shift-p down right");
         h.keys("left");
         let sub = h.core(|c| c.launcher.as_ref().unwrap().submenu_open());
         assert!(!sub && open(&mut h));
@@ -690,7 +783,7 @@ mod palette {
     fn typing_pane_header_lists_its_values() {
         let mut h = rig();
         h.set_settings(|s| s.pane_header = Visibility::OnHover);
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("pane header");
         let found = rows(&mut h);
         let values: Vec<(String, String)> = found
@@ -716,7 +809,7 @@ mod palette {
         assert!(h.has_element("launcher-head-SETTINGS"));
         // A toggle shows its state (unsearched) as its detail.
         h.keys("escape");
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("toggle status on tabs");
         let at = rows(&mut h)
             .iter()
@@ -748,7 +841,7 @@ mod palette {
                 })
             })
         };
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("cursor style underline");
         assert_eq!(
             selected_target(&mut h),
@@ -764,7 +857,7 @@ mod palette {
         // The theme follows a scheme picked here (the root re-themes on the store's notify).
         h.set_settings(|s| s.scheme = Scheme::Dark);
         assert_eq!(t().name, dark().name);
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("colour scheme light");
         assert_eq!(
             selected_target(&mut h),
@@ -774,7 +867,7 @@ mod palette {
         assert_eq!(t().name, light().name, "re-themed at once");
         // A toggle flips.
         let before = settings(&mut h).status_on_tabs;
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("toggle status on tabs");
         h.keys("enter");
         assert_eq!(settings(&mut h).status_on_tabs, !before);
@@ -787,7 +880,7 @@ mod palette {
         let mut h = rig();
         h.set_settings(|s| s.scheme = Scheme::Dark);
         assert_eq!(t().name, dark().name);
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("dark theme");
         let current: Vec<String> = rows(&mut h)
             .iter()
@@ -796,7 +889,7 @@ mod palette {
             .collect();
         assert_eq!(current, ["Theme: 22nd Dark (dark)"]);
         h.keys("escape");
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("dark theme moss");
         assert_eq!(
             selected_target(&mut h),
@@ -809,7 +902,7 @@ mod palette {
         assert!(!open(&mut h), "a pick closes it");
         assert_eq!(settings(&mut h).dark_theme, "moss");
         assert_eq!(t().name, "Moss", "re-themed at once");
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("light theme paper");
         assert_eq!(
             selected_target(&mut h),
@@ -839,7 +932,7 @@ mod palette {
         h.wait_core("the new tab's shell", |c| c.pending_spawns.is_empty());
         h.settle();
         block(&mut h, id, "Allow rm -rf?");
-        h.keys("cmd-t");
+        h.keys("cmd-shift-p");
         let listed = rows(&mut h);
         let first_tab = listed
             .iter()
@@ -870,7 +963,7 @@ mod palette {
                 .expect("the plain tab")
         });
         h.keys("escape");
-        h.keys("cmd-t");
+        h.keys("cmd-shift-p");
         h.type_text(&plain.label);
         let at = rows(&mut h)
             .iter()
@@ -887,7 +980,7 @@ mod palette {
     #[test]
     fn ctrl_j_k_move_highlight() {
         let mut h = rig();
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text("split");
         let n = rows(&mut h).len();
         assert!(n >= 3, "{n} rows");
@@ -908,7 +1001,7 @@ mod palette {
     #[test]
     fn field_keeps_focus_after_ctrl_j_k() {
         let mut h = rig();
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         assert!(field_focused(&mut h));
         h.keys("ctrl-j ctrl-n ctrl-k ctrl-p");
         assert!(open(&mut h), "the keys never close it");
@@ -967,7 +1060,7 @@ fn titles(h: &mut Harness) -> (String, String) {
     })
 }
 
-/// G6: ⌘K "rename tab" Enter turns the palette into a prompt (a caption, the field, no rows);
+/// G6: ⇧⌘P "rename tab" Enter turns the palette into a prompt (a caption, the field, no rows);
 /// a name and Enter label the tab. The next prompt is prefilled and all selected, so typing
 /// replaces it; Esc cancels; an empty answer clears. Rename Pane names the header. No key
 /// reaches a PTY.
@@ -977,7 +1070,7 @@ fn rename_tab_and_pane_through_the_prompt() {
     let mark = writes(&h).len();
     let (auto_tab, auto_header) = titles(&mut h);
     let rename = |h: &mut Harness, what: &str, c: Command| {
-        h.keys("cmd-k");
+        h.keys("cmd-shift-p");
         h.type_text(what);
         assert_eq!(selected_target(h), Target::Command(c));
         h.keys("enter");

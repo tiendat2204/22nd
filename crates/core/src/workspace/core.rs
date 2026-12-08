@@ -854,6 +854,12 @@ impl WorkspaceCore {
         soonest(Some(REFRESH_INTERVAL), agents)
     }
 
+    /// Whether the window had the keyboard at the last [`Self::tick`] (true before the
+    /// first).
+    pub fn window_focused(&self) -> bool {
+        self.window_was_focused
+    }
+
     /// One frame's work, in the order the egui frame runs it: [`Self::tick_jobs`], the
     /// accounts ([`Self::poll_accounts`]; the window gaining focus tells them and forces a
     /// refresh), [`Self::tick_sessions`], [`Self::notify_tick`], [`Self::maybe_start`], the

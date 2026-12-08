@@ -188,7 +188,7 @@ fn typing_in_settings_never_reaches_main() {
     });
     let v = open_on(&mut h, None);
     h.type_text("tab");
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.type_text("Xin chào");
     let field = h.read_entity(&v, |v| v.search_field());
     assert_eq!(
@@ -199,12 +199,12 @@ fn typing_in_settings_never_reaches_main() {
     assert_eq!(
         new_tabs.get(),
         0,
-        "⌘T (the launcher) in Settings is not main's"
+        "⇧⌘P (the launcher) in Settings is not main's"
     );
     // Positive control: the same chord in main.
     let main = h.main_handle().unwrap();
     h.use_window(main);
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert_eq!(new_tabs.get(), 1);
 }
 

@@ -132,6 +132,8 @@ pub fn close_action(info: &TabInfo) -> Action {
 pub const CLOSE_TAB_TIP: &str = "Close tab (⌘⇧W)";
 /// The bar's `+` plate's tooltip.
 pub const NEW_TAB_TIP: &str = "Open (⌘T): new tab, tabs, worktrees, commands";
+/// The gpui bars' `+` (Rex keys, batch 2: ⌘T is New Tab, the palette is ⇧⌘P).
+pub const PALETTE_NEW_TAB_TIP: &str = "Open (⇧⌘P): new tab, tabs, worktrees, commands";
 /// The `…` plate's tooltip (a narrow bar's buttons in a menu).
 pub const GROUP_MENU_TIP: &str = "Group actions";
 
@@ -183,6 +185,25 @@ pub fn bar_tools(
     tools
 }
 
+/// [`bar_tools`] in the gpui bars: the launcher button names the gpui chord (Rex keys,
+/// batch 2: ⇧⌘P), not egui's ⌘T.
+pub fn palette_bar_tools(
+    close_plate: bool,
+    title_buttons: Option<TitleButtons>,
+    platform: Platform,
+) -> Vec<Tool> {
+    let mut tools = bar_tools(close_plate, title_buttons, platform);
+    for t in &mut tools {
+        if t.action == TabAction::Launcher {
+            t.tip = match crate::keybindings::default_hint(platform, Command::OpenLauncher) {
+                key if key.is_empty() => "Open launcher".to_owned(),
+                key => format!("Open launcher {key}"),
+            };
+        }
+    }
+    tools
+}
+
 /// One button of the sidebar title cell's row (Rex, G11): what it runs, its glyph and size,
 /// tooltip, the blue dot and the "on" plate.
 #[derive(Debug, Clone, PartialEq)]
@@ -204,7 +225,8 @@ pub struct TitleTool {
 /// command palette (the full launcher), `+` runs New Tab. Changes is not here: ⌘⇧C and the
 /// palette reach it.
 pub fn title_cell_tools(activity: bool, unseen: bool, p: Platform) -> [TitleTool; 3] {
-    let tip = |what: &str, c: Command| match hint(p, c) {
+    // The gpui app's hints (Rex keys: ⇧⌘P the palette, ⌘T New Tab).
+    let tip = |what: &str, c: Command| match crate::keybindings::default_hint(p, c).as_str() {
         "" => what.to_owned(),
         key => format!("{what} {key}"),
     };
@@ -251,6 +273,14 @@ pub fn new_tab_tool() -> Tool {
         tip: "New tab or launcher (⌘T)".to_owned(),
         action: TabAction::New,
         dot: false,
+    }
+}
+
+/// [`new_tab_tool`] in the gpui bars (Rex keys: the palette is ⇧⌘P).
+pub fn palette_new_tab_tool() -> Tool {
+    Tool {
+        tip: "New tab or launcher (⇧⌘P)".to_owned(),
+        ..new_tab_tool()
     }
 }
 
@@ -353,8 +383,17 @@ mod tests {
         assert!(t[0].dot && !t[1].dot && !t[2].dot);
         assert!(t.iter().all(|t| !t.on));
         assert_eq!(t[0].tip, "Activity ⌘.");
-        assert_eq!(t[1].tip, "Command Palette ⌘T");
-        assert_eq!(t[2].tip, "New Tab");
+        // Rex keys (batch 2): the palette is ⇧⌘P, New Tab ⌘T.
+        assert_eq!(t[1].tip, "Command Palette ⇧⌘P");
+        assert_eq!(t[2].tip, "New Tab ⌘T");
+        let bar = palette_bar_tools(
+            false,
+            Some(TitleButtons { changes_dot: false }),
+            Platform::Mac,
+        );
+        assert_eq!(bar[1].tip, "Open launcher ⇧⌘P");
+        assert_eq!(palette_new_tab_tool().tip, "New tab or launcher (⇧⌘P)");
+        assert!(PALETTE_NEW_TAB_TIP.contains("⇧⌘P"));
         let on = title_cell_tools(true, false, Platform::Mac);
         assert!(on[0].on && !on[0].dot && !on[1].on && !on[2].on);
     }

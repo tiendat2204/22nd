@@ -99,6 +99,13 @@ pub enum Command {
     /// Add a repo by typing its path (the band with Tab completion). Palette only: with
     /// `Features::folder_picker`, Add repo opens the folder picker instead.
     AddRepoByPath,
+    /// Rex's Change Session… (G15): the launcher as a picker of the worktrees and their tabs,
+    /// with New worktree at the end (gpui ⌘K; its chord comes from
+    /// `keybindings::default_chord`, egui's ⌘K stays the launcher).
+    ChangeWorktree,
+    /// Rex's Toggle Toolbar Layout (G17, ⇧⌘S): the sidebar layout (tabs Left) and the
+    /// horizontal tabs (Above) swap; the choice is saved as `Settings::tab_bar_position`.
+    ToggleToolbarLayout,
 }
 
 /// Keys handled by views, not by `take_commands`.
@@ -167,6 +174,8 @@ pub const GPUI_ONLY: &[Command] = &[
     Command::RenameTab,
     Command::RenamePane,
     Command::AddRepoByPath,
+    Command::ChangeWorktree,
+    Command::ToggleToolbarLayout,
 ];
 
 /// What the full palette lists: [`LISTED`] followed by the [`GPUI_ONLY`] commands.
@@ -219,6 +228,8 @@ pub const PALETTE: &[(Command, &str)] = &[
     (Command::RenameTab, "Rename tab"),
     (Command::RenamePane, "Rename pane"),
     (Command::AddRepoByPath, "Add repo by path…"),
+    (Command::ChangeWorktree, "Change worktree…"),
+    (Command::ToggleToolbarLayout, "Toggle toolbar layout"),
 ];
 
 /// The palette label of [`Command::MuteTab`] while the focused tab is muted.
@@ -267,11 +278,13 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             Command::ScrollToBottom => "⌘↘",
             Command::ResetFontSize => "⌘0",
             Command::ToggleFullScreen => "⌃⌘F",
+            Command::MarkTabUnread => "⌥⌘U",
+            Command::ToggleToolbarLayout => "⇧⌘S",
             Command::BalanceSplits
             | Command::SplitBestFit
             | Command::CopyDebugInfo
             | Command::MuteTab
-            | Command::MarkTabUnread
+            | Command::ChangeWorktree
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
             | Command::SelectAllInPane
@@ -330,7 +343,9 @@ pub fn hint(p: Platform, c: Command) -> &'static str {
             | Command::SelectAllInPane
             | Command::RenameTab
             | Command::RenamePane
-            | Command::AddRepoByPath => "",
+            | Command::AddRepoByPath
+            | Command::ChangeWorktree
+            | Command::ToggleToolbarLayout => "",
         },
     }
 }
@@ -584,11 +599,16 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             Command::ScrollToBottom => (Key::End, cmd),
             Command::ResetFontSize => (Key::Num0, cmd),
             Command::ToggleFullScreen => (Key::F, Modifiers { ctrl: true, ..cmd }),
+            // Rex: Mark as Unread ⌥⌘U, Toggle Toolbar Layout ⇧⌘S (both free in egui).
+            Command::MarkTabUnread => (Key::U, with(cmd, true, false)),
+            Command::ToggleToolbarLayout => (Key::S, with(cmd, false, true)),
+            // Rex's ⌘K: egui's ⌘K is the launcher, so the chord is gpui's alone
+            // (`keybindings::default_chord`).
+            Command::ChangeWorktree => return None,
             Command::BalanceSplits
             | Command::SplitBestFit
             | Command::CopyDebugInfo
             | Command::MuteTab
-            | Command::MarkTabUnread
             | Command::ToggleSidebarTabs
             | Command::ToggleQuickTerminal
             | Command::SelectAllInPane
@@ -648,7 +668,9 @@ pub fn chord_for(p: Platform, c: Command) -> Option<Chord> {
             | Command::SelectAllInPane
             | Command::RenameTab
             | Command::RenamePane
-            | Command::AddRepoByPath => return None,
+            | Command::AddRepoByPath
+            | Command::ChangeWorktree
+            | Command::ToggleToolbarLayout => return None,
         },
     })
 }
@@ -1445,8 +1467,14 @@ mod gpui_only_tests {
                 Command::ToggleFullScreen,
                 (Key::F, Modifiers { ctrl: true, ..cmd }),
             ),
+            // Rex batch 2 (G15-G17 and §5): Mark as Unread, Toggle Toolbar Layout.
+            (Command::MarkTabUnread, (Key::U, cmd_alt)),
+            (Command::ToggleToolbarLayout, (Key::S, cmd_shift)),
         ];
-        assert_eq!(want.len() + PALETTE_ONLY.len(), GPUI_ONLY.len());
+        assert_eq!(
+            want.len() + PALETTE_ONLY.len() + GPUI_KEYMAP_ONLY.len(),
+            GPUI_ONLY.len()
+        );
         for (c, chord) in want {
             assert!(GPUI_ONLY.contains(&c), "{c:?}");
             assert_eq!(chord_for(M, c), Some(chord), "{c:?}");
@@ -1461,6 +1489,17 @@ mod gpui_only_tests {
         assert_eq!(hint(M, Command::CopyMode), "⇧⌘X");
         assert_eq!(hint(M, Command::ResetFontSize), "⌘0");
         assert_eq!(hint(M, Command::ToggleFullScreen), "⌃⌘F");
+        assert_eq!(hint(M, Command::MarkTabUnread), "⌥⌘U");
+        assert_eq!(hint(M, Command::ToggleToolbarLayout), "⇧⌘S");
+        // Rex's ⌘K Change Worktree: egui's ⌘K stays the launcher, so its chord is the gpui
+        // keymap's alone (`keybindings::default_chord`).
+        for c in GPUI_KEYMAP_ONLY {
+            assert!(GPUI_ONLY.contains(&c), "{c:?}");
+            for p in [M, W] {
+                assert_eq!(chord_for(p, c), None, "{p:?} {c:?}");
+                assert_eq!(hint(p, c), "", "{p:?} {c:?}");
+            }
+        }
         // ⌘0 was free: the tab digits start at ⌘1.
         assert_eq!(command_for_on(M, Key::Num0, cmd), None);
         // Palette-only: no chord and no hint on either platform.
@@ -1474,14 +1513,13 @@ mod gpui_only_tests {
     }
 
     /// The gpui-only commands the palette alone runs (E3: Balance Splits, Split Best Fit; ⌘↩
-    /// for the latter is the owner's call).
-    const PALETTE_ONLY: [Command; 12] = [
+    /// for the latter is the owner's call). Mark Tab Unread left for ⌥⌘U (Rex batch 2).
+    const PALETTE_ONLY: [Command; 11] = [
         Command::BalanceSplits,
         Command::SplitBestFit,
         Command::ReloadKeybindings,
         Command::CopyDebugInfo,
         Command::MuteTab,
-        Command::MarkTabUnread,
         Command::ToggleSidebarTabs,
         Command::ToggleQuickTerminal,
         Command::SelectAllInPane,
@@ -1489,6 +1527,10 @@ mod gpui_only_tests {
         Command::RenamePane,
         Command::AddRepoByPath,
     ];
+
+    /// The gpui-only commands whose chord only the gpui keymap has (it would clash with an
+    /// egui chord in `chord_for`).
+    const GPUI_KEYMAP_ONLY: [Command; 1] = [Command::ChangeWorktree];
 
     #[test]
     fn listed_is_unchanged() {

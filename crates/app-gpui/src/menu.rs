@@ -15,7 +15,8 @@
 //!   the commands), and every chord shown has ⌘: on macOS a ⌘ chord is not typed into a
 //!   PTY (`core::terminal::input::is_app_chord`; G1's five text-editing chords are the
 //!   exception, and no menu item uses them), so no chord the terminal needs is taken.
-//! - The fire-once commands in the menu (`shell::fires_once`: Close Pane, Close Tab, Activity)
+//! - The fire-once commands in the menu (`shell::fires_once`: Close Pane, Close Tab, Activity,
+//!   and Rex batch 2's Change Worktree…, Command Palette… and Toggle Toolbar Layout)
 //!   dispatch their own unbound actions ([`chordless_actions`]), which run the same command but
 //!   show no chord. With the window first this is caution, not need (the held-key interceptor
 //!   swallows a held ⌘W's repeats, so the menu never sees them): once a Mac run confirms a
@@ -56,6 +57,9 @@ actions!(
         MenuCloseTab,
         MenuClosePane,
         MenuToggleActivity,
+        MenuChangeWorktree,
+        MenuOpenLauncher,
+        MenuToggleToolbarLayout,
     ]
 );
 
@@ -66,6 +70,12 @@ pub fn chordless_actions() -> Vec<(Box<dyn Action>, Command)> {
         (Box::new(MenuCloseTab), Command::CloseTab),
         (Box::new(MenuClosePane), Command::ClosePane),
         (Box::new(MenuToggleActivity), Command::ToggleActivity),
+        (Box::new(MenuChangeWorktree), Command::ChangeWorktree),
+        (Box::new(MenuOpenLauncher), Command::OpenLauncher),
+        (
+            Box::new(MenuToggleToolbarLayout),
+            Command::ToggleToolbarLayout,
+        ),
     ]
 }
 
@@ -115,8 +125,14 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Quit 22nd", Quit),
         ]),
+        // Rex keys (batch 2): New Tab ⌘T, New Worktree ⌘N (Rex's New Session), Change
+        // Worktree… (⌘K) and the Command Palette (⇧⌘P).
         Menu::new("File").items([
-            command_item("New Terminal Tab", Command::NewTab),
+            command_item("New Tab", Command::NewTab),
+            command_item("New Worktree", Command::NewWorktree),
+            MenuItem::separator(),
+            command_item("Change Worktree…", Command::ChangeWorktree),
+            command_item("Command Palette…", Command::OpenLauncher),
             MenuItem::separator(),
             command_item("Close Pane", Command::ClosePane),
             command_item("Close Tab", Command::CloseTab),
@@ -132,6 +148,7 @@ pub fn menus() -> Vec<Menu> {
         ]),
         Menu::new("View").items([
             command_item("Show or Hide Sidebar", Command::ToggleSidebar),
+            command_item("Toggle Toolbar Layout", Command::ToggleToolbarLayout),
             command_item("Show or Hide Activity", Command::ToggleActivity),
             MenuItem::separator(),
             command_item("Bigger Terminal Text", Command::TermFontBigger),
@@ -284,7 +301,11 @@ mod tests {
             (
                 "File",
                 vec![
-                    ("New Terminal Tab", "twentytwo::NewTab"),
+                    ("New Tab", "twentytwo::NewTab"),
+                    ("New Worktree", "twentytwo::NewWorktree"),
+                    ("-", ""),
+                    ("Change Worktree…", "twentytwo::MenuChangeWorktree"),
+                    ("Command Palette…", "twentytwo::MenuOpenLauncher"),
                     ("-", ""),
                     ("Close Pane", "twentytwo::MenuClosePane"),
                     ("Close Tab", "twentytwo::MenuCloseTab"),
@@ -304,6 +325,10 @@ mod tests {
                 "View",
                 vec![
                     ("Show or Hide Sidebar", "twentytwo::ToggleSidebar"),
+                    (
+                        "Toggle Toolbar Layout",
+                        "twentytwo::MenuToggleToolbarLayout",
+                    ),
                     ("Show or Hide Activity", "twentytwo::MenuToggleActivity"),
                     ("-", ""),
                     ("Bigger Terminal Text", "twentytwo::TermFontBigger"),

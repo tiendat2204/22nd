@@ -260,7 +260,7 @@ fn esc_reaches_the_terminal_after_a_terminal_click() {
 #[test]
 fn list_takes_the_keys_once_the_launcher_closes() {
     let (mut h, a, b) = two_worktrees();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(h.core(|c| c.launcher.is_some()));
     // The palette's "Show or hide activity" (the chord is held while the launcher is open).
     h.core_mut(|c| c.toggle_activity());

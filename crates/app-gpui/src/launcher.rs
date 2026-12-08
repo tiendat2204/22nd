@@ -1,4 +1,5 @@
-//! The quick-open launcher (⌘T, ⌘K, a group's `+`), gpui side: a square popup hung under the
+//! The quick-open launcher (the command palette ⇧⌘P, a group's `+`; Rex keys, batch 2), gpui
+//! side: a square popup hung under the
 //! focused group's `+` (or the top of its panes) with one search field, the ranked rows (QUICK
 //! OPEN, TABS, WORKTREES, COMMANDS) and, beside an agent row, the account submenu. The model is
 //! `twenty2nd_core::launcher`, kept by the workspace core as `core.launcher`; every step goes
@@ -27,6 +28,11 @@
 //! holds a `Prompt`, the same popup is a caption (the prompt's title), the same field
 //! (prefilled with the current label, all selected; the automatic title as its placeholder)
 //! and a footer, with no list. Enter (`launcher_accept`) answers with the text, Esc cancels.
+//!
+//! Picker mode (⌘K, Rex's Change Session…, G15): while the core's launcher is a picker, the
+//! same popup lists the worktrees, each followed by its tabs (indented), the current one
+//! marked ✓, and New worktree ⌘N last (core's `worktree_picker_rows`); no section captions,
+//! the field says "Filter or create…", and the footer names its keys.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -69,6 +75,12 @@ const LIST_MAX_H: f32 = 312.0;
 /// A click this close to an agent row's right edge is on its `›`.
 const CHEVRON_ZONE: f32 = 36.0;
 pub const PLACEHOLDER: &str = "Search tabs, worktrees, commands";
+/// The worktree picker's field (Rex's ⌘K "Filter or create…").
+pub const PICKER_PLACEHOLDER: &str = "Filter or create…";
+/// The worktree picker's footer.
+pub const PICKER_FOOTER: &str = "↑↓ ⌃J⌃K move   ↵ go   esc close";
+/// A tab row's indent under its worktree in the picker.
+const PICKER_INDENT: f32 = 14.0;
 /// A prompt's footer (G6): an empty answer clears the label.
 pub const PROMPT_FOOTER: &str = "↵ rename (empty clears)   esc cancel";
 
@@ -194,9 +206,13 @@ impl LauncherView {
     /// The core opened (or moved) the launcher: an empty query (a prompt: its value, all
     /// selected), the field has the keyboard.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self
-            .core
-            .with(|c| c.launcher.as_ref().and_then(|l| l.prompt().cloned()));
+        let (prompt, picker) = self.core.with(|c| {
+            let l = c.launcher.as_ref();
+            (
+                l.and_then(|l| l.prompt().cloned()),
+                l.is_some_and(|l| l.is_picker()),
+            )
+        });
         self.field.update(cx, |f, cx| match &prompt {
             Some(p) => {
                 f.set_placeholder(&p.placeholder, cx);
@@ -204,7 +220,14 @@ impl LauncherView {
                 f.select_all_text(cx);
             }
             None => {
-                f.set_placeholder(PLACEHOLDER, cx);
+                f.set_placeholder(
+                    if picker {
+                        PICKER_PLACEHOLDER
+                    } else {
+                        PLACEHOLDER
+                    },
+                    cx,
+                );
                 f.set_text("", cx);
             }
         });
@@ -496,10 +519,17 @@ impl Render for LauncherView {
                 input,
                 shown,
                 l.prompt().map(|p| p.title.clone()),
+                l.is_picker(),
             ))
         });
-        let Some(((anchor, selected, sub_row, sub_selected, reveal), rows, input, shown, prompt)) =
-            state
+        let Some((
+            (anchor, selected, sub_row, sub_selected, reveal),
+            rows,
+            input,
+            shown,
+            prompt,
+            picker,
+        )) = state
         else {
             self.popup = Rect::NOTHING;
             self.sub = Rect::NOTHING;
@@ -531,7 +561,8 @@ impl Render for LauncherView {
         let mut content_h = 0.0;
         let mut last = None;
         for (i, row) in rows.iter().enumerate() {
-            if last != Some(row.section) {
+            // The picker has no captions (Rex's ⌘K list).
+            if !picker && last != Some(row.section) {
                 last = Some(row.section);
                 items.push(Item::Head(row.section));
                 content_h += HEAD_H;
@@ -567,7 +598,10 @@ impl Render for LauncherView {
                 Item::Head(s) => list = list.child(caption(s.title(), width)),
                 Item::Row(i) => {
                     let active = selected == *i || sub_row == Some(*i);
-                    let row = self.row(*i, &rows[*i], &shown[*i], width, active, &measure, cx);
+                    let indent = picker && matches!(rows[*i].entry.target, Target::Tab { .. });
+                    let row = self.row(
+                        *i, &rows[*i], &shown[*i], width, active, indent, &measure, cx,
+                    );
                     list = list.child(row);
                 }
             }
@@ -584,7 +618,9 @@ impl Render for LauncherView {
                     .child("No match"),
             );
         }
-        let footer = if sub_row.is_some() {
+        let footer = if picker {
+            PICKER_FOOTER
+        } else if sub_row.is_some() {
             "↑↓ ⌃J⌃K move   ↵ run with account   ← back   esc close"
         } else {
             "↑↓ ⌃J⌃K move   ↵ open   → account   esc close"
@@ -744,6 +780,7 @@ impl LauncherView {
         shown: &Shown,
         width: f32,
         active: bool,
+        indent: bool,
         measure: &GpuiMeasure,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -760,6 +797,7 @@ impl LauncherView {
             .w(px(width))
             .h(px(shown.height()))
             .px(px(PAD))
+            .when(indent, |d| d.pl(px(PAD + PICKER_INDENT)))
             .flex()
             .items_center()
             .gap(px(10.))

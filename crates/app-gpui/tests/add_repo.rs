@@ -68,7 +68,7 @@ fn add_repo_shows_the_picker_from_the_key_the_palette_and_the_sidebar() {
     h.keys("cmd-o");
     assert_eq!(picker.shown.get(), 1, "⌘O");
     assert!(h.core(|c| c.dialog.is_none()), "no band");
-    h.keys("cmd-k");
+    h.keys("cmd-shift-p");
     h.type_text("add repo");
     h.keys("enter");
     assert_eq!(picker.shown.get(), 2, "the palette's Add repo");
@@ -143,7 +143,7 @@ fn git_checks_each_folder_and_a_bad_one_shows_the_bands_error() {
 #[test]
 fn add_repo_by_path_opens_the_band_with_the_home_as_placeholder() {
     let (mut h, _, picker) = rig();
-    h.keys("cmd-k");
+    h.keys("cmd-shift-p");
     h.type_text("add repo by path");
     h.keys("enter");
     assert_eq!(picker.shown.get(), 0, "no picker");

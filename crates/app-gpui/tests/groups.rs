@@ -753,7 +753,7 @@ fn title_tools_at_sidebar_right_edge() {
         .collect();
     assert_eq!(tips[0], "Activity ⌘.");
     assert!(tips[1].starts_with("Command Palette"), "{tips:?}");
-    assert_eq!(tips[2], "New Tab");
+    assert_eq!(tips[2], "New Tab ⌘T", "Rex keys: ⌘T is New Tab");
 }
 
 #[test]
