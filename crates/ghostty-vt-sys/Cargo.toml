@@ -1,6 +1,6 @@
 [package]
 name = "twenty2nd-ghostty-vt-sys"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "FFI to libghostty-vt 1.0.2 (Ghostty, MIT): committed bindings, static link with `link`"

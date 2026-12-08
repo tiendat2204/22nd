@@ -5336,7 +5336,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-accounts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -5346,7 +5346,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -5357,7 +5357,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -5368,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5390,14 +5390,14 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-design"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "resvg 0.50.0",
 ]
 
 [[package]]
 name = "twenty2nd-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -5408,7 +5408,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-gpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -5437,7 +5437,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-notify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5446,14 +5446,14 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-os"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "twenty2nd-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -5463,7 +5463,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5478,7 +5478,7 @@ dependencies = [
 
 [[package]]
 name = "twenty2nd-usage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
