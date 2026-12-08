@@ -477,14 +477,17 @@ mod tests {
     #[test]
     fn an_odd_extension_becomes_img() {
         let tmp = tempfile::tempdir().unwrap();
+        // The writer makes its own 0700 dir: `tempdir()` itself is 0755 on Unix (umask 022),
+        // which the writer rightly refuses.
+        let dir = tmp.path().join("22nd-paste");
         let now = SystemTime::now();
         for ext in ["", "../x", "p ng", "toolongext", "png/"] {
-            let path = write_paste_image(tmp.path(), b"x", ext, now).unwrap();
+            let path = write_paste_image(&dir, b"x", ext, now).unwrap();
             assert!(name(&path).ends_with(".img"), "{ext:?} -> {path:?}");
-            assert_eq!(path.parent(), Some(tmp.path()));
+            assert_eq!(path.parent(), Some(dir.as_path()));
         }
         for ext in ["png", "jpg", "webp", "tiff", "gif"] {
-            let path = write_paste_image(tmp.path(), b"x", ext, now).unwrap();
+            let path = write_paste_image(&dir, b"x", ext, now).unwrap();
             assert!(name(&path).ends_with(&format!(".{ext}")));
         }
     }
@@ -585,7 +588,15 @@ mod tests {
     #[test]
     fn the_sweep_removes_pasted_images_older_than_24_hours_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
+        // A dir the writer would accept: `tempdir()` itself is 0755 on Unix (umask 022), and
+        // the sweep rightly leaves a dir that open alone.
+        let dir = &tmp.path().join("22nd-paste");
+        fs::create_dir(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let old = dir.join("paste-1.png");
         let fresh = dir.join("paste-2.png");
         let other = dir.join("notes.txt");
