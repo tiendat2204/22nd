@@ -49,6 +49,14 @@ pub struct LayoutFile {
         deserialize_with = "lenient_pane_resume"
     )]
     pub pane_resume: BTreeMap<u64, PaneResume>,
+    /// Worktree headers collapsed with their chevron (gpui Rex sidebar). Never written
+    /// empty, so older builds and the egui app's files are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_worktrees: Vec<PathBuf>,
+    /// Worktree path → the header's display label (gpui Rename Worktree…; the branch is
+    /// untouched). Never written empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worktree_labels: BTreeMap<PathBuf, String>,
     /// The file on disk is from a newer 22nd and could not be backed up: never write over it.
     #[serde(skip)]
     pub keep_newer_file: bool,
@@ -93,6 +101,8 @@ impl Default for LayoutFile {
             sidebar_hidden: false,
             pane_cwd: BTreeMap::new(),
             pane_resume: BTreeMap::new(),
+            collapsed_worktrees: Vec::new(),
+            worktree_labels: BTreeMap::new(),
             keep_newer_file: false,
         }
     }

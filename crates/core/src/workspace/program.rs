@@ -375,9 +375,14 @@ impl WorkspaceCore {
 
     /// Mute Tab: mute the focused tab's panes, or unmute them all when it is muted.
     pub(crate) fn toggle_mute_tab(&mut self) {
-        let Some(tab) = self.focused_tab() else {
-            return;
-        };
+        if let Some(tab) = self.focused_tab().cloned() {
+            self.toggle_mute_of(&tab);
+        }
+    }
+
+    /// Mute `tab`'s panes, or unmute them all when it is muted (Mute Tab on any tab: the
+    /// sidebar row menu).
+    pub(crate) fn toggle_mute_of(&mut self, tab: &Tab) {
         let muted = self.tab_muted(tab);
         let ids: Vec<SessionId> = tab.leaves().into_iter().map(|(_, s)| s).collect();
         for id in ids {
@@ -441,9 +446,13 @@ impl WorkspaceCore {
     /// Mark as Unread: the focused tab's latest seen Done (by when its pane went Idle; the
     /// focused pane on a tie) is Done again, held while that pane stays watched.
     pub(crate) fn mark_tab_unread(&mut self) {
-        let Some(tab) = self.focused_tab() else {
-            return;
-        };
+        if let Some(tab) = self.focused_tab().cloned() {
+            self.mark_unread_of(&tab);
+        }
+    }
+
+    /// Mark as Unread on `tab` (any tab: the sidebar row menu).
+    pub(crate) fn mark_unread_of(&mut self, tab: &Tab) {
         let focused = tab.focused_session();
         let when = |id: SessionId| self.program.since.get(&id).map_or(f64::MIN, |s| s.1);
         let Some(id) = tab

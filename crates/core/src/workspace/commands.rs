@@ -700,6 +700,13 @@ impl WorkspaceCore {
                 }
             }
             SidebarAction::CloseWorktreeTabs(path) => self.request_close_worktree_tabs(&path),
+            SidebarAction::SelectWorktree(path) => self.select_worktree(&path),
+            SidebarAction::NewTabIn(path) => self.new_tab_in(&path),
+            SidebarAction::RenameWorktree(path) => {
+                fx.open_launcher = self.open_rename_worktree(&path);
+            }
+            SidebarAction::ToggleWorktreeCollapse(path) => self.toggle_worktree_collapse(&path),
+            SidebarAction::Tab { worktree, pane, op } => fx.merge(self.tab_op(&worktree, pane, op)),
         }
         fx.toggle_changes |= self.changes_gen != gen;
         fx

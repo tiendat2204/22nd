@@ -52,7 +52,7 @@ use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::icon;
 use crate::kit::measure::GpuiMeasure;
-use crate::kit::radius::{RADIUS_MD, RADIUS_SM};
+use crate::kit::radius::{RADIUS_MD, RADIUS_PANE, RADIUS_SM};
 use crate::kit::text_field::{self, FieldEvent, NavKey, TextField};
 use crate::shared_core::SharedCore;
 
@@ -69,8 +69,69 @@ const LIST_MAX_H: f32 = 312.0;
 /// A click this close to an agent row's right edge is on its `›`.
 const CHEVRON_ZONE: f32 = 36.0;
 pub const PLACEHOLDER: &str = "Search tabs, worktrees, commands";
-/// A prompt's footer (G6): an empty answer clears the label.
-pub const PROMPT_FOOTER: &str = "↵ rename (empty clears)   esc cancel";
+/// The rename prompt (Rex, spec §3.2 / §6): about 330 × 88, its top 76 pt from the window's
+/// top (69 below the panes' top in the Left layout), centred over the panes; the field a
+/// 28 pt capsule 6 pt inside the panel, the hint centred in the rest.
+pub const PROMPT_W: f32 = 330.0;
+pub const PROMPT_H: f32 = 88.0;
+pub const PROMPT_TOP: f32 = 69.0;
+pub const PROMPT_PAD: f32 = 6.0;
+pub const PROMPT_FIELD_H: f32 = 28.0;
+
+/// Where the prompt goes over the panes' region `area` in a window `screen`: centred, near
+/// the top, kept 8 pt inside the window.
+pub fn prompt_rect(area: Rect, screen: Rect) -> Rect {
+    let area = if area.width() > 0.0 { area } else { screen };
+    let w = PROMPT_W.min(screen.width() - 16.0);
+    let x = (area.center().x - w / 2.0)
+        .min(screen.max.x - w - 8.0)
+        .max(screen.min.x + 8.0);
+    let y = (area.min.y + PROMPT_TOP)
+        .min(screen.max.y - PROMPT_H - 8.0)
+        .max(screen.min.y + 8.0);
+    Rect::from_min_size(pos2(x, y), vec2(w, PROMPT_H))
+}
+
+/// The hint under the prompt's field (Rex: "Type a new session name"): "Rename tab" asks
+/// for a new tab name.
+pub fn prompt_hint(title: &str) -> String {
+    let what = title.strip_prefix("Rename ").unwrap_or(title);
+    format!("Type a new {} name", what.to_lowercase())
+}
+
+/// The prompt's colours (the contrast pairs read them).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptColors {
+    pub panel: twenty2nd_design::Rgba,
+    pub field: twenty2nd_design::Rgba,
+    pub text: twenty2nd_design::Rgba,
+    pub hint: twenty2nd_design::Rgba,
+    pub rule: twenty2nd_design::Rgba,
+}
+
+impl PromptColors {
+    pub fn of(theme: &twenty2nd_design::theme::Theme) -> PromptColors {
+        PromptColors {
+            panel: theme.card,
+            field: theme.surface,
+            text: theme.fg,
+            hint: theme.dim,
+            rule: theme.rule,
+        }
+    }
+}
+
+/// The prompt's text/background pairs for `palette::contrast_pairs`.
+pub fn prompt_contrast_pairs(
+    theme: &twenty2nd_design::theme::Theme,
+) -> Vec<(&'static str, twenty2nd_design::Rgba, twenty2nd_design::Rgba)> {
+    let c = PromptColors::of(theme);
+    vec![
+        ("rename prompt text", c.text, c.field),
+        ("rename prompt placeholder", c.hint, c.field),
+        ("rename prompt hint", c.hint, c.panel),
+    ]
+}
 
 /// The key context of the popup.
 pub const CONTEXT: &str = "Launcher";
@@ -330,62 +391,70 @@ impl LauncherView {
         }
     }
 
-    /// The launcher as a prompt (G6): the title, the field, the keys; no list. Its rectangle
-    /// is kept for outside clicks, as the list's is.
+    /// The launcher as a prompt (G6, Rex's rename prompt, spec §3.2 / §6): a [`PROMPT_W`]
+    /// panel at the top centre of the panes, the field in a capsule with a magnifier, and
+    /// under it the centred hint ("Type a new tab name"); no list. `area` is the panes'
+    /// region. Its rectangle is kept for outside clicks, as the list's is.
     fn prompt_popup(
         &mut self,
         title: &str,
-        x: f32,
-        y: f32,
-        width: f32,
+        area: Rect,
+        screen: Rect,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let theme = t();
-        let rule = hsla(theme.rule);
-        let h = HEAD_H + FIELD_H + (PAD - 2.0) + 1.0 + ROW_H + 2.0;
-        self.popup = Rect::from_min_size(pos2(x, y), vec2(width, h));
+        let r = prompt_rect(area, screen);
+        self.popup = r;
         self.sub = Rect::NOTHING;
+        let c = PromptColors::of(t());
+        let hint = prompt_hint(title);
+        let selector = format!("launcher-hint:{hint}");
+        let size = chrome_size(FONT_BODY_SIZE, ui_text_size());
         let popup = div()
             .id("launcher")
             .debug_selector(|| "launcher".to_owned())
             .key_context(CONTEXT)
             .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(width))
+            .left(px(r.min.x))
+            .top(px(r.min.y))
+            .w(px(r.width()))
+            .h(px(r.height()))
+            .p(px(PROMPT_PAD))
             .flex()
             .flex_col()
-            .bg(hsla(theme.card))
-            .rounded(px(RADIUS_MD))
+            .bg(hsla(c.panel))
+            .rounded(px(RADIUS_PANE))
             .border_1()
-            .border_color(rule)
+            .border_color(hsla(c.rule))
+            .shadow_lg()
             .occlude()
-            .font_family(MONO)
             .on_mouse_down_out(cx.listener(Self::pressed_outside))
-            .child(caption(title, width))
             .child(
                 div()
                     .debug_selector(|| "launcher-field".to_owned())
-                    .mx(px(PAD))
-                    .h(px(FIELD_H))
+                    .flex_none()
+                    .h(px(PROMPT_FIELD_H))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .rounded_full()
+                    .bg(hsla(c.field))
+                    .text_color(hsla(c.text))
                     .flex()
                     .items_center()
+                    .child(icon(Icon::Search, 13.0, hsla(c.hint)))
                     .child(self.field.clone()),
             )
-            .child(div().h(px(PAD - 2.0)))
-            .child(div().h(px(1.)).bg(rule))
             .child(
                 div()
-                    .debug_selector(|| "launcher-footer".to_owned())
-                    .h(px(ROW_H))
-                    .px(px(PAD))
+                    .debug_selector(move || selector.clone())
+                    .flex_1()
                     .flex()
                     .items_center()
-                    .overflow_hidden()
+                    .justify_center()
                     .whitespace_nowrap()
-                    .text_size(px(chrome_size(FONT_CAP_SIZE, ui_text_size())))
-                    .text_color(hsla(theme.faint))
-                    .child(PROMPT_FOOTER),
+                    .font_family(crate::shell::header::UI_FONT)
+                    .text_size(px(size))
+                    .text_color(hsla(c.hint))
+                    .child(hint),
             );
         div().absolute().top_0().left_0().size_full().child(popup)
     }
@@ -496,10 +565,17 @@ impl Render for LauncherView {
                 input,
                 shown,
                 l.prompt().map(|p| p.title.clone()),
+                c.cache.groups_area,
             ))
         });
-        let Some(((anchor, selected, sub_row, sub_selected, reveal), rows, input, shown, prompt)) =
-            state
+        let Some((
+            (anchor, selected, sub_row, sub_selected, reveal),
+            rows,
+            input,
+            shown,
+            prompt,
+            area,
+        )) = state
         else {
             self.popup = Rect::NOTHING;
             self.sub = Rect::NOTHING;
@@ -511,6 +587,11 @@ impl Render for LauncherView {
             window.focus(&handle, cx);
         }
 
+        if let Some(title) = prompt {
+            return self
+                .prompt_popup(&title, area, screen, cx)
+                .into_any_element();
+        }
         let width = WIDTH.min(screen.width() - 16.0);
         let x = anchor
             .min
@@ -518,11 +599,6 @@ impl Render for LauncherView {
             .min(screen.max.x - width - 8.0)
             .max(screen.min.x + 8.0);
         let y = anchor.max.y + 2.0;
-        if let Some(title) = prompt {
-            return self
-                .prompt_popup(&title, x, y, width, cx)
-                .into_any_element();
-        }
         let list_h = LIST_MAX_H.min((screen.max.y - y - 110.0).max(ROW_H * 3.0));
 
         // The list: captions and rows, with each row's offset in it.

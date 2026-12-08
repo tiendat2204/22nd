@@ -985,11 +985,11 @@ fn rename_tab_and_pane_through_the_prompt() {
         assert!(h.core(|c| c.launcher.as_ref().unwrap().prompt().is_some()));
         assert!(rows(h).is_empty(), "a prompt lists no rows");
         h.settle();
-        assert!(h.has_element("launcher-footer"));
+        assert!(h.has_element("launcher-field"));
         assert!(field_focused(h));
     };
     rename(&mut h, "rename tab", Command::RenameTab);
-    assert!(h.has_element("launcher-head-Rename tab"));
+    assert!(h.has_element("launcher-hint:Type a new tab name"));
     assert_eq!(query(&mut h), "");
     h.type_text("auth");
     h.keys("enter");
@@ -1012,7 +1012,7 @@ fn rename_tab_and_pane_through_the_prompt() {
     assert_eq!(titles(&mut h).0, auto_tab);
     // A pane.
     rename(&mut h, "rename pane", Command::RenamePane);
-    assert!(h.has_element("launcher-head-Rename pane"));
+    assert!(h.has_element("launcher-hint:Type a new pane name"));
     h.type_text("server");
     h.keys("enter");
     assert_eq!(titles(&mut h), ("server".to_owned(), "server".to_owned()));

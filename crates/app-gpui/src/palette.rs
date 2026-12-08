@@ -272,6 +272,7 @@ pub fn contrast_pairs(theme: &Theme) -> Vec<(&'static str, Rgba, Rgba)> {
     // ERR badge), the palette rows (G6), the Activity list (G7) and the title-cell tools (G8).
     pairs.extend(crate::tab_status::contrast_pairs(theme));
     pairs.extend(crate::launcher::contrast_pairs(theme));
+    pairs.extend(crate::launcher::prompt_contrast_pairs(theme));
     pairs.extend(crate::activity_view::contrast_pairs(theme));
     pairs.extend(crate::title_tools::contrast_pairs(theme));
     pairs

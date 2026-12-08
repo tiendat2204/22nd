@@ -204,6 +204,46 @@ pub enum SidebarAction {
     Help,
     /// Rex tabs: close every tab of a worktree (Rex's session "Close"); the worktree stays.
     CloseWorktreeTabs(PathBuf),
+    /// Rex sidebar (G5, Codex #2): a click on a worktree header selects that worktree, even
+    /// one with no tab (no shell opens: the title row's `+` opens one there).
+    SelectWorktree(PathBuf),
+    /// The header menu's "New Tab in Worktree" (Rex's "New Tab in Session") and the header's
+    /// hover ⊕: select the worktree and open a tab in it.
+    NewTabIn(PathBuf),
+    /// The header menu's "Rename Worktree…": the top-centre prompt sets the header's display
+    /// label (`LayoutFile::worktree_labels`), never the git branch.
+    RenameWorktree(PathBuf),
+    /// The header's collapse chevron and its menu's Collapse / Expand (saved in
+    /// `LayoutFile::collapsed_worktrees`).
+    ToggleWorktreeCollapse(PathBuf),
+    /// A tab row's menu entry or its hover ×: `op` on the tab holding `pane` of `worktree`.
+    Tab {
+        worktree: PathBuf,
+        pane: PaneId,
+        op: TabOp,
+    },
+}
+
+/// What a sidebar tab row's menu (Rex's tab menu, spec §3.2, G6) does to its tab. None of
+/// them needs the tab to be selected first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabOp {
+    /// "Rename Tab…": the top-centre prompt for this tab's label.
+    Rename,
+    /// "Mute Tab" / "Unmute Tab".
+    Mute,
+    /// "Mark as Unread".
+    MarkUnread,
+    /// "Move Tab Up" / "Move Tab Down": one place within its list.
+    MoveUp,
+    MoveDown,
+    /// "Move into Current Tab": its panes join the selected tab as a split at the right.
+    MoveIntoCurrent,
+    /// "Move to Worktree ›": to the end of that worktree's tab list.
+    MoveTo(PathBuf),
+    /// "Close Tab" and the row's hover ×: the close flow (asks while an agent runs, parks
+    /// for ⇧⌘T Undo Close).
+    Close,
 }
 
 /// Two-digit, zero-padded count (`03`, `12`, `128`).
@@ -512,6 +552,8 @@ pub struct SideSection {
     pub repo_root: Option<PathBuf>,
     pub can_branch: bool,
     pub deletable: bool,
+    /// Collapsed with its chevron (Rex): the header stays, its rows are not listed.
+    pub collapsed: bool,
     pub rows: Vec<SideTab>,
 }
 
@@ -580,6 +622,9 @@ pub fn side_layout(top: f32, list: &SideList) -> Vec<(SideRow, (f32, f32))> {
     for (i, s) in list.sections.iter().enumerate() {
         out.push((SideRow::Head(i), (y, y + SIDE_HEAD_H)));
         y += SIDE_HEAD_H;
+        if s.collapsed {
+            continue;
+        }
         for j in 0..s.rows.len() {
             out.push((SideRow::Tab(i, j), (y, y + SIDE_ROW_H)));
             y += SIDE_ROW_H;
@@ -735,6 +780,7 @@ mod tests {
             repo_root: None,
             can_branch: false,
             deletable: false,
+            collapsed: false,
             rows,
         };
         SideList {

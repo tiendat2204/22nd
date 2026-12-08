@@ -209,12 +209,13 @@ impl WorkspaceCore {
                 let path = &w.worktree.path;
                 sections.push(SideSection {
                     path: path.clone(),
-                    label: w.worktree.branch.clone().unwrap_or_else(|| dir_name(path)),
+                    label: self.section_label(path),
                     repo: several.then(|| r.repo.name.clone()),
                     dirty: w.status.as_ref().is_some_and(|s| s.dirty_files > 0),
                     repo_root: Some(r.repo.root.clone()),
                     can_branch: r.repo.kind == RepoKind::Git,
                     deletable: r.repo.kind == RepoKind::Git && !w.worktree.is_main,
+                    collapsed: self.layout.collapsed_worktrees.contains(path),
                     rows: self.side_tabs(path, selected == Some(path.as_path())),
                 });
             }
@@ -222,7 +223,8 @@ impl WorkspaceCore {
         for p in self.other_keys() {
             let rows = self.side_tabs(&p, selected == Some(p.as_path()));
             sections.push(SideSection {
-                label: tilde(&p, self.home.as_deref()),
+                label: self.section_label(&p),
+                collapsed: self.layout.collapsed_worktrees.contains(&p),
                 path: p,
                 repo: None,
                 dirty: false,
@@ -244,6 +246,29 @@ impl WorkspaceCore {
             reveal_selected: self.reveal_selected,
             new_worktree,
         }
+    }
+
+    /// A sidebar header's text: the user's label (Rename Worktree…), else
+    /// [`default_section_label`](Self::default_section_label).
+    pub fn section_label(&self, path: &Path) -> String {
+        match self.layout.worktree_labels.get(path) {
+            Some(l) => l.clone(),
+            None => self.default_section_label(path),
+        }
+    }
+
+    /// A sidebar header's text without a user label: the branch (the directory name when
+    /// detached or not git) for a worktree, `~/path` for a loose folder.
+    pub fn default_section_label(&self, path: &Path) -> String {
+        self.snapshot
+            .repos
+            .iter()
+            .flat_map(|r| &r.worktrees)
+            .find(|w| w.worktree.path == path)
+            .map_or_else(
+                || tilde(path, self.home.as_deref()),
+                |w| w.worktree.branch.clone().unwrap_or_else(|| dir_name(path)),
+            )
     }
 
     /// Worktree `wt`'s tabs as sidebar rows; with `selected` (the shown worktree) its focused

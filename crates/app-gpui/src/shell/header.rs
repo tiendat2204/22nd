@@ -49,6 +49,7 @@ use super::{place, Act, Intent, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
 use crate::kit::icon;
+use crate::kit::menu::Entry;
 use crate::kit::radius::RADIUS_SM;
 use crate::tab_status::pane_extras;
 
@@ -285,6 +286,10 @@ pub struct HeaderPlan {
     pub ports: Option<PortsChip>,
     /// The `COPY` mark, while the pane is in copy mode and the header has room (F3).
     pub copy: Option<Rect>,
+    /// The pane is zoomed, and its tab holds more than one pane (the menu's Zoom / Restore
+    /// and Close follow the buttons' rules even when a narrow header drops them).
+    pub zoomed: bool,
+    pub multi: bool,
 }
 
 impl HeaderPlan {
@@ -482,6 +487,8 @@ pub fn plan_header(
         },
         ports,
         copy,
+        zoomed,
+        multi,
     }
 }
 
@@ -626,11 +633,46 @@ pub fn header_element(
             rec,
         ));
     }
+    let entries = pane_menu(plan, group, pane);
+    let open = act.clone();
     place(h)
         .group(hover_group.clone())
         .debug_selector(move || format!("hdr-{}", pane.0))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            open(Intent::PaneMenu(ev.position, entries.clone()), window, cx);
+        })
         .children(out)
         .into_any_element()
+}
+
+/// The pane header's right-click menu (Rex, spec §4, G13): Rename Pane…, Reset Terminal ─
+/// Split Right, Split Down ─ Float Pane, Zoom Pane (Restore Pane while zoomed) ─ Close Pane.
+/// Each runs on this pane (focused first). Reset Terminal and Float Pane have no backing
+/// feature yet and are greyed, as Float's button is; Zoom and Close follow the buttons.
+pub fn pane_menu(plan: &HeaderPlan, group: GroupId, pane: PaneId) -> Vec<Entry<Intent>> {
+    let run = |c: Command| Intent::PaneClick(group, pane, Some(c));
+    let acts = plan.multi || plan.zoomed;
+    vec![
+        Entry::item("Rename Pane…", run(Command::RenamePane)),
+        Entry::item_if("Reset Terminal", false, run(Command::ClosePane)),
+        Entry::Separator,
+        Entry::item("Split Right", run(Command::SplitRight)),
+        Entry::item("Split Down", run(Command::SplitDown)),
+        Entry::Separator,
+        Entry::item_if("Float Pane", false, run(Command::ZoomPane)),
+        Entry::item_if(
+            if plan.zoomed {
+                "Restore Pane"
+            } else {
+                "Zoom Pane"
+            },
+            acts,
+            run(Command::ZoomPane),
+        ),
+        Entry::Separator,
+        Entry::item_if("Close Pane", acts, run(Command::ClosePane)),
+    ]
 }
 
 /// One header button, inside the header (whose hover group is `hover_group`).
