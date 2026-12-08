@@ -26,9 +26,11 @@
 //! row in place, which moves the pins below it up one row and leaves a pin on the top row
 //! where it is. Only `bottom` is read there, and pieces stay under `rows` bytes.
 //!
-//! Also cut out as pieces of their own: each alternate-screen switch (rows scrolled on the
-//! alternate screen are not counted; see `AltSwitchSplit`) and the final byte of each
-//! `CSI 3 J`, so rows scrolled right before a clear are counted before it erases their pins.
+//! Also cut out as pieces of their own: the final byte of each alternate-screen switch, found
+//! across writes (`AltSwitch`), so rows pushed on the primary screen right before or after it
+//! are counted and entering is always seen (rows scrolled on the alternate screen are not
+//! counted); and the final byte of each `CSI 3 J`, so rows scrolled right before a clear are
+//! counted before it erases their pins.
 //! A resize on the primary screen keeps the cursor's absolute row: the count moves by the
 //! cursor's row change, as alacritty's does.
 //!
@@ -38,8 +40,8 @@
 //! of the history size, as alacritty's count does (P3). It is exact unless history was trimmed
 //! meanwhile, which the oldest row's pin tells exactly (pages go oldest first): then, or with no
 //! scrollback, or when the entry was not seen (a terminal restored onto the alternate screen),
-//! the change is still added as a best effort and the scroll epoch
-//! moves.
+//! the change is still added as a best effort and the scroll epoch moves. A full reset that
+//! leaves the alternate screen drops history and moves the epoch itself: nothing is added.
 //!
 //! **Synchronized updates.** The library parses held output at once, but the session shows the
 //! screen from before the hold until it ends (GE4 holds the wakeup, GE5 the snapshot). Writes
@@ -55,7 +57,6 @@ use std::ptr;
 use twenty2nd_ghostty_vt_sys as ffi;
 
 use super::{render, GhosttyEngine};
-use crate::engine::alacritty::AltSwitchSplit;
 use crate::engine::{Raw, TermEngine};
 
 /// The rows-scrolled count and the pins it is measured with.
@@ -125,10 +126,10 @@ pub(super) fn write_counted(e: &mut GhosttyEngine, bytes: &[u8]) {
                 // `rest[end - 1]` is the final byte of a `CSI 3 J`.
                 write_split(e, &rest[..end - 1]);
                 let clear = &rest[end - 1..end];
-                // Keeps the hold scanner in step; a `J` never starts a hold.
-                let hit = e.syncs.find(clear);
+                // Keeps the scanners in step; a `J` never starts a hold or switches screens.
+                let hit = e.syncs.find(clear).or(e.switches.find(clear));
                 debug_assert!(hit.is_none());
-                write_piece(e, clear, true);
+                write_piece(e, clear, Piece::Erase);
                 // The history absolute rows lived in is gone; trims are measured afresh.
                 e.lose_count();
                 e.count.trimmed_to = None;
@@ -142,22 +143,37 @@ pub(super) fn write_counted(e: &mut GhosttyEngine, bytes: &[u8]) {
     }
 }
 
-/// `bytes` in pieces: each alternate-screen switch on its own, a cut before the final byte of
-/// each hold start (the screen and count are kept there), the rest sized by [`piece_len`].
+/// `bytes` in pieces: the final byte of each alternate-screen switch on its own, the rest as
+/// [`write_holds`] cuts it.
 fn write_split(e: &mut GhosttyEngine, bytes: &[u8]) {
-    for segment in AltSwitchSplit(bytes) {
-        let mut rest = segment;
-        while let Some(i) = e.syncs.find(rest) {
-            write_sized(e, &rest[..i]);
-            if e.sync_deadline().is_none() {
-                // Everything before the final byte is output from before the hold.
-                e.remember_released();
-            }
-            write_piece(e, &rest[i..=i], false);
-            rest = &rest[i + 1..];
+    let mut rest = bytes;
+    while let Some(i) = e.switches.find(rest) {
+        write_holds(e, &rest[..i]);
+        let switch = &rest[i..=i];
+        // It may start a hold too (`CSI ? 1049 ; 2026 h`).
+        if e.syncs.find(switch).is_some() && e.sync_deadline().is_none() {
+            e.remember_released();
         }
-        write_sized(e, rest);
+        write_piece(e, switch, Piece::Switch);
+        rest = &rest[i + 1..];
     }
+    write_holds(e, rest);
+}
+
+/// `bytes` in pieces: a cut before the final byte of each hold start (the screen and count are
+/// kept there), the rest sized by [`piece_len`].
+fn write_holds(e: &mut GhosttyEngine, bytes: &[u8]) {
+    let mut rest = bytes;
+    while let Some(i) = e.syncs.find(rest) {
+        write_sized(e, &rest[..i]);
+        if e.sync_deadline().is_none() {
+            // Everything before the final byte is output from before the hold.
+            e.remember_released();
+        }
+        write_piece(e, &rest[i..=i], Piece::Plain);
+        rest = &rest[i + 1..];
+    }
+    write_sized(e, rest);
 }
 
 /// `bytes` in pieces of at most [`piece_len`].
@@ -165,7 +181,7 @@ fn write_sized(e: &mut GhosttyEngine, bytes: &[u8]) {
     let mut rest = bytes;
     while !rest.is_empty() {
         let n = piece_len(e).clamp(1, rest.len());
-        write_piece(e, &rest[..n], false);
+        write_piece(e, &rest[..n], Piece::Plain);
         rest = &rest[n..];
     }
 }
@@ -194,11 +210,21 @@ fn piece_len(e: &GhosttyEngine) -> usize {
     short.max(room).max(after_trim)
 }
 
+/// What a piece is, for [`count_piece`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    Plain,
+    /// The final byte of a `CSI 3 J`: its history drop is no trim.
+    Erase,
+    /// The final byte of an alternate-screen switch.
+    Switch,
+}
+
 /// Parse one piece and add the rows it pushed into history (see [`count_piece`]).
-fn write_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
+fn write_piece(e: &mut GhosttyEngine, piece: &[u8], kind: Piece) {
     let held = e.sync_deadline().is_some();
     let rows = e.count.rows;
-    count_piece(e, piece, erases);
+    count_piece(e, piece, kind);
     if !held && e.sync_deadline().is_some() {
         // A hold the scanner missed (it is cut at its final byte otherwise, with the count kept
         // right before): keep the count from before this piece at least. The kept screen is
@@ -207,22 +233,22 @@ fn write_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
     }
 }
 
-/// Parse one piece and add the rows it pushed into history. `erases`: the piece erases the
-/// scrollback (its history drop is no trim).
-fn count_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
+/// Parse one piece and add the rows it pushed into history.
+fn count_piece(e: &mut GhosttyEngine, piece: &[u8], kind: Piece) {
     if e.alt_screen() {
         // Rows scrolled on the alternate screen are not counted.
+        let epoch = e.scroll_epoch();
         vt_write(e, piece);
         if !e.alt_screen() {
-            left_alt(e);
+            left_alt(e, e.scroll_epoch() != epoch);
         }
         return;
     }
     let rows = e.size().rows;
     let pinned = pin(e, false, 0) & pin(e, true, rows.saturating_sub(1));
-    // A switch is a piece of its own (`AltSwitchSplit`) or ends one (cut across writes or
-    // pieces), with its final byte.
-    let oldest = piece.last() == Some(&b'h') && pin_oldest(e);
+    // Entering is seen on a switch's final byte (an entry another way, not seen, loses the
+    // count if the terminal is resized before leaving).
+    let oldest = kind == Piece::Switch && pin_oldest(e);
     let before = history_size(e);
     let epoch = e.scroll_epoch();
     vt_write(e, piece);
@@ -246,7 +272,7 @@ fn count_piece(e: &mut GhosttyEngine, piece: &[u8], erases: bool) {
             if reset {
                 // A full reset dropped history: trims are measured afresh.
                 e.count.trimmed_to = None;
-            } else if primary && !erases && after < before + k {
+            } else if primary && kind != Piece::Erase && after < before + k {
                 // History shorter than the rows pushed onto it: the oldest pages were trimmed.
                 e.count.trimmed_to = Some(after);
             }
@@ -360,10 +386,11 @@ pub(super) fn resized_in_alt(e: &mut GhosttyEngine) {
 
 /// Back on the primary screen: rows the resizes on the alternate screen pushed into its
 /// history (or pulled out of it) are the history size's change, unless that cannot be measured
-/// (module docs).
-fn left_alt(e: &mut GhosttyEngine) {
+/// (module docs). `reset`: the epoch moved in the piece that left (a full reset, which also
+/// dropped history): nothing to add, and the epoch moved once already.
+fn left_alt(e: &mut GhosttyEngine, reset: bool) {
     let stay = std::mem::take(&mut e.count.alt);
-    if !stay.resized {
+    if !stay.resized || reset {
         return;
     }
     let now = history_size(e);

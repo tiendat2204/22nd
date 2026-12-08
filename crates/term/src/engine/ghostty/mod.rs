@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use twenty2nd_ghostty_vt_sys as ffi;
 
-use super::sync_scan::SyncStart;
+use super::sync_scan::{AltSwitch, SyncStart};
 use super::{EngineKind, Raw, TermEngine};
 use crate::screen::{palette, Rgb, Screen, Size};
 use crate::session::EventProxy;
@@ -67,6 +67,8 @@ pub(crate) struct GhosttyEngine {
     render: render::Render,
     /// Spots `CSI ? 2026 h` (a hold starts), so the screen and count before it can be kept.
     syncs: SyncStart,
+    /// Spots alternate-screen switches, each parsed as a piece of its own (`history.rs`).
+    switches: AltSwitch,
     /// The alternate screen was active after the last write piece.
     on_alt: bool,
 }
@@ -144,6 +146,7 @@ impl GhosttyEngine {
             count: history::Count::default(),
             render: render::Render::default(),
             syncs: SyncStart::default(),
+            switches: AltSwitch::default(),
             on_alt: false,
         }
     }
