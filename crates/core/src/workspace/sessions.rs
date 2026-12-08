@@ -224,6 +224,7 @@ impl WorkspaceCore {
         if open_shell && !has_tabs && self.snapshot.find(path).is_some() {
             self.new_tab();
         }
+        self.rex_watch_selection();
     }
 
     /// Attach is send-only on the daemon client: at worst one write timeout per frame (a

@@ -163,6 +163,36 @@ fn closing_the_last_tab_jumps_back_to_the_previous_worktree() {
     );
 }
 
+/// A worktree selected and its last tab closed before any tick (one pump turn, e.g. a
+/// background window): the close still jumps back to the tab viewed before.
+#[test]
+fn closing_the_last_tab_right_after_selecting_it_jumps_back() {
+    // With Undo Close the tab parks (leaves the layout) at once, as in the gpui app.
+    let mut r = rig_with(Features {
+        undo_close: true,
+        ..rex()
+    });
+    r.run(Command::SplitRight);
+    r.until(|c| c.pending_spawns.is_empty());
+    r.tick();
+    r.select(APP_X);
+    r.until(|c| c.pending_spawns.is_empty());
+    r.tick();
+    let x = focused(&r);
+    // Back to `/r/app` and close its only tab (both panes) with no tick in between.
+    r.core.select(Path::new(APP));
+    r.run(Command::CloseTab);
+    r.until(|c| c.closing.is_empty() && !c.undo.busy());
+    r.tick();
+    assert!(!r.core.layout.worktrees.contains_key(Path::new(APP)));
+    assert_eq!(
+        selected(&r),
+        Path::new(APP_X),
+        "back to the tab viewed before"
+    );
+    assert_eq!(focused(&r), x);
+}
+
 /// egui unchanged: without the flag the emptied worktree stays selected (its empty state).
 #[test]
 fn without_rex_tabs_the_emptied_worktree_stays_selected() {
