@@ -186,7 +186,72 @@ fn scroll_epoch_moves_on_full_reset_and_alt_screen_resize() {
     e.resize(Size { cols: 30, rows: 6 });
     assert_eq!(e.scroll_epoch(), 1, "same size: nothing moved");
     e.resize(Size { cols: 30, rows: 4 });
-    assert_eq!(e.scroll_epoch(), 2);
+    e.resize(Size { cols: 12, rows: 9 });
+    e.write(b"\x1b[?1049l");
+    assert_eq!(
+        e.scroll_epoch(),
+        1,
+        "a resize on the alternate screen is counted on leaving"
+    );
+    // An entry cut across writes is seen all the same.
+    e.write(b"\x1b[?10");
+    e.write(b"49h");
+    assert!(e.alt_screen());
+    e.resize(Size { cols: 30, rows: 6 });
+    e.write(b"\x1b[?1049l");
+    assert_eq!(e.scroll_epoch(), 1);
+}
+
+/// A resize on the alternate screen past the line limit: libghostty-vt 1.0.2 trims nothing
+/// while it resizes or rewraps the hidden primary screen (history may run over the limit until
+/// the next row is written there), so the oldest row's pin stays and the change is measured.
+#[test]
+fn alt_screen_resize_past_the_limit_is_measured() {
+    crate::engine::conformance::with_scrollback(
+        concat!(
+            module_path!(),
+            "::alt_screen_resize_past_the_limit_is_measured"
+        ),
+        64,
+        || {
+            let long: Vec<u8> = (0..4000)
+                .map(|i| format!("{i:05} {}\r\n", "x".repeat(70)))
+                .collect::<String>()
+                .into_bytes();
+            let mut e = make(80, 6);
+            e.write(&long);
+            let history = e.history_size();
+            for (cols, rows) in [(80, 3), (10, 3), (80, 20)] {
+                e.write(b"\x1b[?1049h");
+                e.resize(Size { cols, rows });
+                e.write(b"\x1b[?1049l");
+                assert_eq!(e.scroll_epoch(), 0, "{cols}x{rows}: history {history}");
+            }
+        },
+    );
+}
+
+/// With no scrollback the hidden primary screen drops rows instead of keeping them: a resize
+/// on the alternate screen cannot be measured and leaving it moves the epoch.
+#[test]
+fn alt_screen_resize_with_no_scrollback_loses_the_count() {
+    crate::engine::conformance::with_scrollback(
+        concat!(
+            module_path!(),
+            "::alt_screen_resize_with_no_scrollback_loses_the_count"
+        ),
+        0,
+        || {
+            let mut e = make(20, 6);
+            e.write(&crate::engine::conformance::lines(0..30));
+            e.write(b"\x1b[?1049h\x1b[?1049l");
+            assert_eq!(e.scroll_epoch(), 0, "no resize");
+            e.write(b"\x1b[?1049h");
+            e.resize(Size { cols: 20, rows: 3 });
+            e.write(b"\x1b[?1049l");
+            assert_eq!(e.scroll_epoch(), 1);
+        },
+    );
 }
 
 #[test]
