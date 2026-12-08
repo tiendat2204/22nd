@@ -1151,6 +1151,10 @@ impl Shell {
             {
                 window.focus(&handle, cx);
             }
+        } else if keyboard && window.focused(cx).is_none() {
+            // No pane to type in (the worktree's last tab closed): the shell keeps the keys,
+            // so its chords still run.
+            window.focus(&self.focus, cx);
         }
         self.keyboard = focused;
     }
