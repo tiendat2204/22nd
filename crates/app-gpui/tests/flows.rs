@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::Harness;
-use twenty2nd_core::commands::{chord_for, Command, Platform, GPUI_ONLY};
+use twenty2nd_core::commands::{Command, GPUI_ONLY};
 use twenty2nd_core::fake_backend::{lock, Call};
+use twenty2nd_core::keybindings::Keymap;
 use twenty2nd_core::launcher::Target;
 use twenty2nd_core::notify::fakes::{self, SharedNotifier};
 use twenty2nd_core::notify::NotifyGlue;
@@ -97,7 +98,7 @@ fn settings_view(h: &mut Harness) -> Option<gpui::Entity<SettingsView>> {
     h.app(|cx| handle.entity(cx).ok())
 }
 
-/// ⌘T, type, Esc; ⌘F, type, Esc; ⌘,, type, ⌘W: each overlay keeps its own text, and no byte
+/// ⇧⌘P, type, Esc; ⌘F, type, Esc; ⌘,, type, ⌘W: each overlay keeps its own text, and no byte
 /// reaches any PTY until the terminal has the keyboard again.
 #[test]
 fn launcher_then_find_then_settings_keep_keys_apart() {
@@ -107,8 +108,8 @@ fn launcher_then_find_then_settings_keep_keys_apart() {
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
 
-    h.keys("cmd-t");
-    assert!(launcher_open(&mut h), "⌘T opens the launcher");
+    h.keys("cmd-shift-p");
+    assert!(launcher_open(&mut h), "⇧⌘P opens the launcher");
     h.type_text("spl");
     assert_eq!(launcher_query(&mut h), "spl");
     h.keys("escape");
@@ -263,7 +264,7 @@ fn telex_in_launcher_find_and_terminal() {
     let mark = h.backend().calls().len();
 
     // tieengs → tiếng in the launcher.
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.ime(&["t", "ti", "tie", "tiê", "tiên", "tiêng"], "tiếng");
     assert_eq!(launcher_query(&mut h), "tiếng");
     h.keys("escape");
@@ -330,7 +331,7 @@ fn idle_renders_stay_flat() {
     assert_eq!(tabs[1].progress, None);
     assert!(tabs[1].still, "the watched tab's mark stands still");
     let main = h.main_handle().unwrap();
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     h.keys("escape");
     h.keys("cmd-f");
     h.type_text("x");
@@ -800,7 +801,7 @@ fn settings(h: &mut Harness) -> twenty2nd_core::prefs::settings::Settings {
     })
 }
 
-/// The palette flips a setting (⌘T "toggle status on tabs" Enter); ⌘. lists the blocked pane
+/// The palette flips a setting (⇧⌘P "toggle status on tabs" Enter); ⌘. lists the blocked pane
 /// of the other worktree and Enter goes there; ⌥⌘[ comes back to where the user was. No key
 /// reaches a PTY on the way.
 #[test]
@@ -823,9 +824,9 @@ fn palette_toggle_setting_then_activity_then_back() {
     h.settle();
     let mark = h.backend().calls().len();
 
-    // ⌘T, the setting's row, Enter: it flips and the launcher closes.
+    // ⇧⌘P, the setting's row, Enter: it flips and the launcher closes.
     let before = settings(&mut h).status_on_tabs;
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(launcher_open(&mut h));
     h.type_text("toggle status on tabs");
     assert_eq!(
@@ -871,8 +872,8 @@ fn palette_only_pane_commands_type_nothing() {
         .expect("a tab")
     };
 
-    // ⌘K, "balance splits", Enter: the three columns even out.
-    h.keys("cmd-k");
+    // ⇧⌘P, "balance splits", Enter: the three columns even out.
+    h.keys("cmd-shift-p");
     assert!(launcher_open(&mut h));
     h.type_text("balance splits");
     assert_eq!(
@@ -890,8 +891,8 @@ fn palette_only_pane_commands_type_nothing() {
         assert!((w - widths[0]).abs() <= 16.0, "{widths:?}");
     }
 
-    // ⌘K, "split pane best fit", Enter: a fourth pane, focused.
-    h.keys("cmd-k");
+    // ⇧⌘P, "split pane best fit", Enter: a fourth pane, focused.
+    h.keys("cmd-shift-p");
     h.type_text("split pane best fit");
     assert_eq!(
         selected_target(&mut h),
@@ -921,12 +922,14 @@ fn no_keys_reach_ptys_from_new_chords() {
     three_shells(&mut h);
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
+    let keymap = Keymap::default();
     for c in GPUI_ONLY {
         // The palette-only commands have no chord (`palette_only_pane_commands_type_nothing`
         // runs E3's two; F4's Reload Keybindings only re-reads `keybindings.json`; E6's Copy
         // Debug Info has `copy_debug_info_fills_the_clipboard`); no other
-        // gpui-only command may lose its chord.
-        let Some(chord) = chord_for(Platform::Mac, *c) else {
+        // gpui-only command may lose its chord (the gpui table's: Rex batch 2's ⌘K, ⇧⌘S,
+        // ⌥⌘U included).
+        let Some(chord) = keymap.chord(*c) else {
             assert!(
                 matches!(
                     c,
@@ -935,7 +938,6 @@ fn no_keys_reach_ptys_from_new_chords() {
                         | Command::ReloadKeybindings
                         | Command::CopyDebugInfo
                         | Command::MuteTab
-                        | Command::MarkTabUnread
                         | Command::ToggleSidebarTabs
                         | Command::ToggleQuickTerminal
                         | Command::SelectAllInPane
@@ -1007,6 +1009,21 @@ fn no_keys_reach_ptys_from_new_chords() {
                 h.keys(&ks);
                 assert!(!h.with_window(|w, _| w.is_fullscreen()), "{ks} again");
             }
+            // Rex batch 2: ⌘K opens the worktree picker (Esc closes it); ⇧⌘S swaps the
+            // layout and back.
+            Command::ChangeWorktree => {
+                assert!(
+                    h.core(|c| c.launcher.as_ref().is_some_and(|l| l.is_picker())),
+                    "{ks}"
+                );
+                h.keys("escape");
+                assert!(h.core(|c| c.launcher.is_none()), "{ks}");
+            }
+            Command::ToggleToolbarLayout => {
+                let flipped = h.core(|c| c.prefs.tab_bar_position);
+                h.keys(&ks);
+                assert_ne!(h.core(|c| c.prefs.tab_bar_position), flipped, "{ks} again");
+            }
             _ => {}
         }
         assert_eq!(writes_since(&h, mark), vec![], "{ks} typed nothing");
@@ -1029,6 +1046,66 @@ fn no_keys_reach_ptys_from_new_chords() {
     h.type_text("x");
     wait_written(&mut h, mark, now, b"x");
     assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
+}
+
+/// Rex keys (batch 2, spec §5 / G15-G17) pressed with a terminal holding the keyboard: each
+/// runs its command and no byte reaches a PTY. ⌘T a new tab at the end of the worktree in the
+/// focused pane's directory; ⌘K the worktree picker; ⇧⌘P the palette; ⌘/ (and ⌘B) the
+/// sidebar; ⇧⌘S the toolbar layout; ⌥⌘W (and ⇧⌘W) Close Tab; ⌥⌘U Mark as Unread.
+#[test]
+fn rex_chords_run_their_commands_and_type_nothing() {
+    let mut h = Harness::with_bars();
+    three_shells(&mut h);
+    let mark = h.backend().calls().len();
+    let tabs = |h: &mut Harness| {
+        h.core(|c| {
+            let sel = c.layout.selected.clone().unwrap();
+            c.layout.worktrees[&sel].tabs().count()
+        })
+    };
+    let launcher = |h: &mut Harness| h.core(|c| c.launcher.as_ref().map(|l| l.is_picker()));
+    // ⌘T: a new tab, the last one, focused.
+    let before = tabs(&mut h);
+    h.keys("cmd-t");
+    wait_sessions(&mut h, 4);
+    assert_eq!(tabs(&mut h), before + 1, "⌘T");
+    assert_eq!(launcher(&mut h), None, "⌘T opens no launcher");
+    let last = h.core(|c| {
+        let sel = c.layout.selected.clone().unwrap();
+        let wt = &c.layout.worktrees[&sel];
+        let g = wt.group(wt.focused).unwrap();
+        g.active + 1 == g.tabs.len()
+    });
+    assert!(last, "the new tab is the last one and active");
+    // ⌘K: the picker; ⇧⌘P: the palette.
+    h.keys("cmd-k");
+    assert_eq!(launcher(&mut h), Some(true), "⌘K");
+    h.keys("escape");
+    h.keys("cmd-shift-p");
+    assert_eq!(launcher(&mut h), Some(false), "⇧⌘P");
+    h.keys("escape");
+    // ⌘/ and ⌘B: the sidebar.
+    let hidden = |h: &mut Harness| h.core(|c| c.sidebar_hidden());
+    let was = hidden(&mut h);
+    h.keys("cmd-/");
+    assert_ne!(hidden(&mut h), was, "⌘/");
+    h.keys("cmd-b");
+    assert_eq!(hidden(&mut h), was, "⌘B");
+    // ⇧⌘S: the layout, twice.
+    let layout = h.core(|c| c.prefs.tab_bar_position);
+    h.keys("cmd-shift-s");
+    assert_ne!(h.core(|c| c.prefs.tab_bar_position), layout, "⇧⌘S");
+    h.keys("cmd-shift-s");
+    assert_eq!(h.core(|c| c.prefs.tab_bar_position), layout, "⇧⌘S again");
+    // ⌥⌘U: Mark as Unread on the focused tab (nothing to mark: no change, no bytes).
+    h.keys("cmd-alt-u");
+    // ⌥⌘W: Close Tab (a shell: no confirmation).
+    let before = tabs(&mut h);
+    h.keys("cmd-alt-w");
+    h.settle();
+    assert_eq!(tabs(&mut h), before - 1, "⌥⌘W");
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "no bytes in any PTY");
 }
 
 /// G5: ⌃Tab and ⌃⇧Tab step through the tabs as ⌘⇧] and ⌘⇧[ do, and never type a Tab.

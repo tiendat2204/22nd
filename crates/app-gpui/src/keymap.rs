@@ -8,21 +8,28 @@
 //!
 //! Rex adopt (A2): the gpui-only commands (`core::commands::GPUI_ONLY`: Undo Close, Activity,
 //! prompt jumps, back / forward) have actions and bindings here too; core's `command_for_on`
-//! (egui's path) never returns them, so their chords come from `chord_for` alone. The
+//! (egui's path) never returns them, so their chords come from `chord_for` (or, for ⌘K's
+//! Change Worktree, from the gpui table) alone. The
 //! palette-only ones (Balance Splits, Split Best Fit, Reload Keybindings) have an action and
 //! no default binding (`keybindings.json` may bind them). Copy Mode (F3) is bound to ⇧⌘X.
 //!
-//! F4: the command bindings come from core's [`Keymap`] (`keybindings.json` over the macOS
-//! table). [`install`] binds the defaults; [`apply`] swaps in another table, and
+//! F4: the command bindings come from core's [`Keymap`] (`keybindings.json` over the gpui
+//! default table). [`install`] binds the defaults; [`apply`] swaps in another table, and
 //! [`effective_chord`] answers what a command is bound to now.
+//!
+//! Rex keys (batch 2, spec §5 / G15-G17): the default table is core's
+//! `keybindings::default_chord`: the macOS table with ⌘T New Tab, ⌘K Change Worktree… (the
+//! launcher as a worktree and tab picker), ⇧⌘P the command palette, ⌘/ the sidebar (⌘B its
+//! twin), ⇧⌘S Toggle Toolbar Layout, ⌥⌘W Close Tab (⇧⌘W its twin) and ⌥⌘U Mark as Unread.
+//! The egui app keeps its table (⌘T / ⌘K the launcher).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{actions, Action, App, Global, KeyBinding};
-use twenty2nd_core::commands::{chord_for, Chord, Command, Platform, ViewKey};
+use twenty2nd_core::commands::{Chord, Command, ViewKey};
 pub use twenty2nd_core::keybindings::keystroke;
-use twenty2nd_core::keybindings::Keymap;
+use twenty2nd_core::keybindings::{default_chord, Keymap};
 
 /// The root view's key context.
 pub const WORKSPACE: &str = "Workspace";
@@ -106,6 +113,9 @@ actions!(
         RenamePane,
         // Palette-only: Add repo by path… (the path band; Add repo opens the folder picker).
         AddRepoByPath,
+        // Rex batch 2: ⌘K's worktree picker, ⇧⌘S's toolbar layout.
+        ChangeWorktree,
+        ToggleToolbarLayout,
         // `ViewKey`s.
         Find,
         FindNext,
@@ -208,6 +218,8 @@ command_table! {
     RenameTab => Command::RenameTab,
     RenamePane => Command::RenamePane,
     AddRepoByPath => Command::AddRepoByPath,
+    ChangeWorktree => Command::ChangeWorktree,
+    ToggleToolbarLayout => Command::ToggleToolbarLayout,
 }
 
 /// The view key `a` stands for, if any.
@@ -294,13 +306,13 @@ struct ActiveKeymap(Arc<Keymap>);
 
 impl Global for ActiveKeymap {}
 
-/// F4: the chord `c` runs from now (`keybindings.json` over the macOS table; `None`: unbound
-/// or no shortcut). The one place frontends ask: the menu bar, copy mode and the Quick
-/// Terminal read their chords here.
+/// F4: the chord `c` runs from now (`keybindings.json` over the gpui default table; `None`:
+/// unbound or no shortcut). The one place frontends ask: the menu bar, copy mode and the
+/// Quick Terminal read their chords here.
 pub fn effective_chord(cx: &App, c: Command) -> Option<Chord> {
     match cx.try_global::<ActiveKeymap>() {
         Some(active) => active.0.chord(c),
-        None => chord_for(Platform::Mac, c),
+        None => default_chord(c),
     }
 }
 
@@ -375,7 +387,7 @@ mod tests {
     fn every_listed_command_has_a_binding() {
         let all = bindings();
         for &(c, label) in LISTED {
-            let Some(ch) = chord_for(Platform::Mac, c) else {
+            let Some(ch) = default_chord(c) else {
                 continue;
             };
             let want = parse(&keystroke(ch));
@@ -401,28 +413,22 @@ mod tests {
         Some((key, mods))
     }
 
-    /// Every binding, hand-typed ones and alternatives included, is a chord core maps to the
-    /// same command or view key (a gpui-only command: its `chord_for` chord, which
-    /// `command_for_on` never returns).
+    /// Every binding, hand-typed ones and alternatives included, is a chord core's default
+    /// keymap maps to the same command, or a view key core maps the same way; a gpui-only
+    /// command's chord is never an egui one (`command_for_on` never returns it).
     #[test]
     fn every_binding_parses_back_to_core() {
-        use twenty2nd_core::commands::{command_for_on, view_key_on, GPUI_ONLY};
+        use twenty2nd_core::commands::{command_for_on, view_key_on, Platform, GPUI_ONLY};
+        let km = Keymap::default();
         for b in bindings() {
             let ks = b.keystrokes()[0].inner();
             let (key, m) = chord_of(ks).unwrap_or_else(|| panic!("unknown key in {ks:?}"));
             let action = b.action();
             match (command_of(action), view_key_of(action)) {
-                (Some(c), _) if GPUI_ONLY.contains(&c) => {
-                    assert_eq!(command_for_on(Platform::Mac, key, m), None, "{ks:?}");
-                    let want = parse(&keystroke(chord_for(Platform::Mac, c).unwrap()));
-                    assert_eq!(ks, &want, "{c:?}");
-                }
                 (Some(c), _) => {
-                    // G5's ⌃Tab / ⌃⇧Tab are default alternatives only, not in core's macOS table.
-                    let alt =
-                        twenty2nd_core::keybindings::default_alternatives(c).contains(&(key, m));
-                    if !alt {
-                        assert_eq!(command_for_on(Platform::Mac, key, m), Some(c), "{ks:?}")
+                    assert_eq!(km.command_on((key, m)), Some(c), "{ks:?}");
+                    if GPUI_ONLY.contains(&c) {
+                        assert_ne!(command_for_on(Platform::Mac, key, m), Some(c), "{ks:?}");
                     }
                 }
                 (None, Some(vk)) => {
@@ -441,7 +447,7 @@ mod tests {
         let all = bindings();
         for &(c, label) in PALETTE {
             assert_eq!(command_of(action_for(c).as_ref()), Some(c), "{label}");
-            let Some(ch) = chord_for(Platform::Mac, c) else {
+            let Some(ch) = default_chord(c) else {
                 continue;
             };
             let want = parse(&keystroke(ch));
@@ -473,10 +479,19 @@ mod tests {
         let km = Keymap::from_json(
             r#"[{ "command": "open_launcher", "keys": "cmd-p" },
                 { "command": "toggle_sidebar", "keys": null },
-                { "command": "reload_keybindings", "keys": "cmd-alt-r" }]"#,
+                { "command": "reload_keybindings", "keys": "cmd-alt-r" },
+                { "command": "change_worktree", "keys": "cmd-shift-k" },
+                { "command": "new_tab", "keys": "cmd-alt-n" },
+                { "command": "toggle_toolbar_layout", "keys": "cmd-alt-l" }]"#,
         );
         let bs = command_bindings(&km);
         assert_eq!(of(&bs, Command::OpenLauncher), vec![parse("cmd-p")]);
+        assert_eq!(of(&bs, Command::ChangeWorktree), vec![parse("cmd-shift-k")]);
+        assert_eq!(of(&bs, Command::NewTab), vec![parse("cmd-alt-n")]);
+        assert_eq!(
+            of(&bs, Command::ToggleToolbarLayout),
+            vec![parse("cmd-alt-l")]
+        );
         assert!(of(&bs, Command::ToggleSidebar).is_empty());
         assert_eq!(
             of(&bs, Command::ReloadKeybindings),
@@ -484,9 +499,28 @@ mod tests {
         );
         assert_eq!(of(&bs, Command::SplitRight), vec![parse("cmd-d")]);
         let defaults = command_bindings(&Keymap::default());
+        // Rex keys (batch 2).
         assert_eq!(
             of(&defaults, Command::OpenLauncher),
-            vec![parse("cmd-t"), parse("cmd-k")]
+            vec![parse("cmd-shift-p")]
+        );
+        assert_eq!(of(&defaults, Command::ChangeWorktree), vec![parse("cmd-k")]);
+        assert_eq!(of(&defaults, Command::NewTab), vec![parse("cmd-t")]);
+        assert_eq!(
+            of(&defaults, Command::ToggleSidebar),
+            vec![parse("cmd-/"), parse("cmd-b")]
+        );
+        assert_eq!(
+            of(&defaults, Command::ToggleToolbarLayout),
+            vec![parse("cmd-shift-s")]
+        );
+        assert_eq!(
+            of(&defaults, Command::CloseTab),
+            vec![parse("cmd-alt-w"), parse("cmd-shift-w")]
+        );
+        assert_eq!(
+            of(&defaults, Command::MarkTabUnread),
+            vec![parse("cmd-alt-u")]
         );
         assert_eq!(
             of(&defaults, Command::TermFontBigger),

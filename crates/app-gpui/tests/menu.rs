@@ -13,8 +13,8 @@ use twenty2nd_core::fake_backend::Call;
 use twenty2nd_gpui::keymap::{command_of, Copy, Find, Paste};
 use twenty2nd_gpui::kit::text_field::SelectAll;
 use twenty2nd_gpui::menu::{
-    chordless_actions, menus, shown_keystroke, MenuClosePane, MenuToggleActivity, OpenReadme,
-    README_URL,
+    chordless_actions, menus, shown_keystroke, MenuChangeWorktree, MenuClosePane,
+    MenuToggleActivity, MenuToggleToolbarLayout, OpenReadme, README_URL,
 };
 use twenty2nd_gpui::shell::fires_once;
 use twenty2nd_proto::SessionId;
@@ -197,9 +197,9 @@ fn no_menu_chord_reaches_a_pty() {
             }
         }
     }
-    // Settings, Hide, Hide Others, Quit, Copy, Paste, Select All, Find, sidebar, text ±,
-    // Reset Font Size (G5), Minimize.
-    assert_eq!(with_chord, 13);
+    // Settings, Hide, Hide Others, Quit, New Tab, New Worktree (Rex batch 2), Copy, Paste,
+    // Select All, Find, sidebar, text ±, Reset Font Size (G5), Minimize.
+    assert_eq!(with_chord, 15);
     for (a, c) in chordless_actions() {
         assert_eq!(shown_chord(&mut h, a.as_ref()), None, "{c:?}");
     }
@@ -218,7 +218,10 @@ fn menu_chords_come_from_the_keymap() {
         ("Paste", "cmd-v"),
         ("Select All", "cmd-a"),
         ("Find…", "cmd-f"),
-        ("Show or Hide Sidebar", "cmd-b"),
+        // Rex keys (batch 2): ⌘T New Tab, ⌘N New Worktree, ⌘/ the sidebar.
+        ("New Tab", "cmd-t"),
+        ("New Worktree", "cmd-n"),
+        ("Show or Hide Sidebar", "cmd-/"),
         ("Bigger Terminal Text", "cmd-="),
         ("Smaller Terminal Text", "cmd--"),
         ("Reset Font Size", "cmd-0"),
@@ -253,7 +256,7 @@ fn edit_items_do_what_their_keys_do() {
         !available(&mut h, &SelectAll),
         "no Select All in a terminal"
     );
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(available(&mut h, &SelectAll), "the launcher's field");
     assert!(available(&mut h, &Copy), "the field takes the menu's Copy");
     assert!(
@@ -287,6 +290,15 @@ fn chordless_items_run_their_commands() {
     assert_eq!(h.frame().panes.len(), 2, "one pane closed");
     click(&mut h, &MenuToggleActivity);
     assert!(h.core(|c| c.activity_mode()));
+    // Rex batch 2: File → Change Worktree… opens the picker; View → Toggle Toolbar Layout
+    // swaps the layout.
+    h.keys("escape");
+    click(&mut h, &MenuChangeWorktree);
+    assert!(h.core(|c| c.launcher.as_ref().is_some_and(|l| l.is_picker())));
+    h.keys("escape");
+    let before = h.core(|c| c.prefs.tab_bar_position);
+    click(&mut h, &MenuToggleToolbarLayout);
+    assert_ne!(h.core(|c| c.prefs.tab_bar_position), before);
     let typed = h.backend().calls()[mark..]
         .iter()
         .any(|c| matches!(c, Call::Write(..)));
@@ -299,8 +311,8 @@ fn a_rebind_moves_the_menu_chord() {
     let mut h = rig();
     let sidebar = twenty2nd_gpui::keymap::action_for(Command::ToggleSidebar);
     let new_tab = twenty2nd_gpui::keymap::action_for(Command::NewTab);
-    assert_eq!(shown_chord(&mut h, sidebar.as_ref()), parsed("cmd-b"));
-    assert_eq!(shown_chord(&mut h, new_tab.as_ref()), None);
+    assert_eq!(shown_chord(&mut h, sidebar.as_ref()), parsed("cmd-/"));
+    assert_eq!(shown_chord(&mut h, new_tab.as_ref()), parsed("cmd-t"));
     std::fs::write(
         h.paths().root.join("keybindings.json"),
         r#"[{ "command": "toggle_sidebar", "keys": "cmd-alt-b" },

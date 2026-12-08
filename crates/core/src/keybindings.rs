@@ -1,6 +1,7 @@
 //! Rebindable shortcuts (Rex "Change Shortcut…", F4): the user's `keybindings.json` in the 22nd
-//! home, merged over the macOS chord table (`commands::chord_for`). Only the gpui app reads the
-//! file (`Features::keybindings`); the egui app keeps its fixed table.
+//! home, merged over the gpui app's default table ([`default_chord`]: the macOS chord table
+//! `commands::chord_for` with Rex's keys over it, batch 2). Only the gpui app reads the file
+//! (`Features::keybindings`) or this table; the egui app keeps its fixed one.
 //!
 //! The file is a JSON array; each entry names a command by its id ([`IDS`]) and gives its keys
 //! in gpui keystroke syntax, or `null` to unbind it:
@@ -88,6 +89,8 @@ pub const IDS: &[(Command, &str)] = &[
     (Command::RenameTab, "rename_tab"),
     (Command::RenamePane, "rename_pane"),
     (Command::AddRepoByPath, "add_repo_by_path"),
+    (Command::ChangeWorktree, "change_worktree"),
+    (Command::ToggleToolbarLayout, "toggle_toolbar_layout"),
 ];
 
 /// `c`'s id in `keybindings.json` (`None`: not rebindable, e.g. `SelectTab(9)`).
@@ -282,10 +285,42 @@ pub fn mac_hint(c: Chord) -> String {
     s
 }
 
+/// The gpui app's default chord for `c`: the macOS table ([`chord_for`]) with Rex's keys over
+/// it (batch 2, spec §5 and G15-G17): ⌘T New Tab, ⌘K Change Worktree…, ⇧⌘P the command
+/// palette (the full launcher), ⌘/ the sidebar (⌘B stays as a twin), ⌥⌘W Close Tab (⇧⌘W
+/// stays as a twin). The egui app never reads this: its ⌘T and ⌘K stay the launcher.
+pub fn default_chord(c: Command) -> Option<Chord> {
+    let shift = Modifiers {
+        shift: true,
+        ..cmd()
+    };
+    let alt = Modifiers { alt: true, ..cmd() };
+    match c {
+        Command::NewTab => Some((Key::T, cmd())),
+        Command::ChangeWorktree => Some((Key::K, cmd())),
+        Command::OpenLauncher => Some((Key::P, shift)),
+        Command::ToggleSidebar => Some((Key::Slash, cmd())),
+        Command::CloseTab => Some((Key::W, alt)),
+        c => chord_for(Platform::Mac, c),
+    }
+}
+
+/// The hint the gpui app shows for `c` on `p` with the default table: the fixed text
+/// ([`hint`]) where [`default_chord`] is the macOS table's chord, else (Rex's keys, macOS)
+/// that chord as the menu shows it.
+pub fn default_hint(p: Platform, c: Command) -> String {
+    let chord = default_chord(c);
+    if p != Platform::Mac || chord == chord_for(Platform::Mac, c) {
+        return hint(p, c).to_owned();
+    }
+    chord.map(mac_hint).unwrap_or_default()
+}
+
 /// The chords besides the primary one that the default table also accepts for `c` (the
-/// shifted symbols a layout may report instead, ⌘K for the launcher, ⌘/ for the sidebar, and G5's ⌃Tab / ⌃⇧Tab
-/// for the next / previous tab, Rex's and every macOS tabbed app's; a terminal cannot tell
-/// ⌃Tab from Tab without a keyboard protocol, so the PTY loses nothing).
+/// shifted symbols a layout may report instead, ⌘B for the sidebar and ⇧⌘W for Close Tab
+/// (their chords before Rex's ⌘/ and ⌥⌘W), and G5's ⌃Tab / ⌃⇧Tab for the next / previous
+/// tab, Rex's and every macOS tabbed app's; a terminal cannot tell ⌃Tab from Tab without a
+/// keyboard protocol, so the PTY loses nothing).
 pub fn default_alternatives(c: Command) -> Vec<Chord> {
     let shift = Modifiers {
         shift: true,
@@ -304,9 +339,10 @@ pub fn default_alternatives(c: Command) -> Vec<Chord> {
         Command::PrevTab => vec![(Key::OpenCurlyBracket, shift), (Key::Tab, ctrl_shift)],
         Command::SplitGroupDown => vec![(Key::Pipe, shift)],
         Command::TermFontBigger => vec![(Key::Plus, cmd()), (Key::Equals, shift)],
-        Command::OpenLauncher => vec![(Key::K, cmd())],
-        // Rex (G16): ⌘/ toggles the sidebar; ⌘B stays its chord.
-        Command::ToggleSidebar => vec![(Key::Slash, cmd())],
+        // Rex (G16): ⌘/ toggles the sidebar; ⌘B stays as its twin.
+        Command::ToggleSidebar => vec![(Key::B, cmd())],
+        // Rex: ⌥⌘W closes the tab; ⇧⌘W (22nd's chord, Rex's Close Window) stays as its twin.
+        Command::CloseTab => vec![(Key::W, shift)],
         _ => Vec::new(),
     }
 }
@@ -335,7 +371,7 @@ impl Default for Keymap {
                 .iter()
                 .map(|&(command, _)| Binding {
                     command,
-                    chord: chord_for(Platform::Mac, command),
+                    chord: default_chord(command),
                     alternatives: default_alternatives(command),
                 })
                 .collect(),
@@ -408,7 +444,7 @@ impl Keymap {
             }
             rank[at] = i + 1;
             let b = &mut km.bindings[at];
-            let default = chord_for(Platform::Mac, c);
+            let default = default_chord(c);
             if chord.zip(default).is_some_and(|(a, d)| same(a, d)) {
                 b.chord = default;
                 b.alternatives = default_alternatives(c);
@@ -467,13 +503,12 @@ impl Keymap {
             .unwrap_or_default()
     }
 
-    /// The launcher's hint for `c` on `p`: the default table's text while `c` keeps its
-    /// default chord (so the egui app, which never loads a file, is unchanged), else the
-    /// effective chord as macOS shows it (empty when unbound).
+    /// The launcher's hint for `c` on `p`: [`default_hint`] while `c` keeps its default
+    /// chord, else the effective chord as macOS shows it (empty when unbound).
     pub fn hint(&self, p: Platform, c: Command) -> String {
         let chord = self.chord(c);
-        if self.binding(c).is_none() || chord == chord_for(Platform::Mac, c) {
-            return hint(p, c).to_owned();
+        if self.binding(c).is_none() || chord == default_chord(c) {
+            return default_hint(p, c);
         }
         chord.map(mac_hint).unwrap_or_default()
     }
@@ -601,6 +636,8 @@ mod tests {
             "rename_tab",
             "rename_pane",
             "add_repo_by_path",
+            "change_worktree",
+            "toggle_toolbar_layout",
         ];
         let got: Vec<&str> = IDS.iter().map(|&(_, id)| id).collect();
         assert_eq!(got, want);
@@ -674,13 +711,18 @@ mod tests {
         );
         assert_eq!(parse_chord("cmd-f5"), Ok((Key::F5, cmd())));
         assert_eq!(parse_chord("cmd-["), Ok((Key::OpenBracket, cmd())));
-        // Every default chord prints in the syntax and parses back to itself.
+        // Every default chord (the macOS table's and Rex's) prints in the syntax and parses
+        // back to itself.
         for &(c, _) in IDS {
-            let Some(ch) = chord_for(Platform::Mac, c) else {
-                continue;
-            };
-            assert_eq!(parse_chord(&keystroke(ch)), Ok(ch), "{c:?}");
+            for ch in chord_for(Platform::Mac, c)
+                .into_iter()
+                .chain(default_chord(c))
+                .chain(default_alternatives(c))
+            {
+                assert_eq!(parse_chord(&keystroke(ch)), Ok(ch), "{c:?}");
+            }
         }
+        assert_eq!(parse_chord("cmd-/"), Ok((Key::Slash, cmd())));
     }
 
     #[test]
@@ -722,11 +764,11 @@ mod tests {
         );
         assert_eq!(
             km.chord(Command::ToggleSidebar),
-            chord_for(Platform::Mac, Command::ToggleSidebar)
+            default_chord(Command::ToggleSidebar)
         );
         assert_eq!(
             km.chord(Command::ZoomPane),
-            chord_for(Platform::Mac, Command::ZoomPane)
+            default_chord(Command::ZoomPane)
         );
         assert_eq!(km.warnings().len(), 2, "{:?}", km.warnings());
         let line = km.warning().unwrap();
@@ -740,17 +782,95 @@ mod tests {
         assert!(km.warnings().is_empty());
         assert_eq!(km.warning(), None);
         for &(c, _) in IDS {
-            assert_eq!(km.chord(c), chord_for(Platform::Mac, c), "{c:?}");
+            assert_eq!(km.chord(c), default_chord(c), "{c:?}");
             for p in [Platform::Mac, Platform::Windows] {
-                assert_eq!(km.hint(p, c), hint(p, c), "{p:?} {c:?}");
+                assert_eq!(km.hint(p, c), default_hint(p, c), "{p:?} {c:?}");
             }
         }
         assert_eq!(
             km.chords(Command::OpenLauncher),
-            vec![(Key::T, cmd()), (Key::K, cmd())]
+            vec![(Key::P, shift_cmd())]
+        );
+        assert_eq!(
+            km.chords(Command::ToggleSidebar),
+            vec![(Key::Slash, cmd()), (Key::B, cmd())]
         );
         assert_eq!(Keymap::from_json("[]"), Keymap::default());
         assert_eq!(Keymap::merge(&[]), Keymap::default());
+    }
+
+    /// Rex batch 2 (§5, G15-G17): the gpui defaults. ⌘T New Tab, ⌘K Change Worktree…, ⇧⌘P the
+    /// palette, ⌘/ the sidebar (⌘B its twin), ⇧⌘S the toolbar layout, ⌥⌘W Close Tab (⇧⌘W its
+    /// twin), ⌥⌘U Mark as Unread; each with its hint, and no chord runs two commands.
+    #[test]
+    fn default_keymap_has_rex_keys() {
+        let km = Keymap::default();
+        let alt = Modifiers { alt: true, ..cmd() };
+        let want = [
+            (Command::NewTab, (Key::T, cmd()), "⌘T"),
+            (Command::ChangeWorktree, (Key::K, cmd()), "⌘K"),
+            (Command::OpenLauncher, (Key::P, shift_cmd()), "⇧⌘P"),
+            (Command::ToggleSidebar, (Key::Slash, cmd()), "⌘/"),
+            (Command::ToggleToolbarLayout, (Key::S, shift_cmd()), "⇧⌘S"),
+            (Command::CloseTab, (Key::W, alt), "⌥⌘W"),
+            (Command::MarkTabUnread, (Key::U, alt), "⌥⌘U"),
+        ];
+        for (c, chord, hint) in want {
+            assert_eq!(km.chord(c), Some(chord), "{c:?}");
+            assert_eq!(km.command_on(chord), Some(c), "{c:?}");
+            assert_eq!(km.hint(Platform::Mac, c), hint, "{c:?}");
+        }
+        assert_eq!(km.command_on((Key::B, cmd())), Some(Command::ToggleSidebar));
+        assert_eq!(
+            km.command_on((Key::W, shift_cmd())),
+            Some(Command::CloseTab)
+        );
+        // Unchanged neighbours.
+        assert_eq!(km.command_on((Key::N, cmd())), Some(Command::NewWorktree));
+        assert_eq!(
+            km.command_on((Key::T, shift_cmd())),
+            Some(Command::UndoClose)
+        );
+        let mut all: Vec<Chord> = Vec::new();
+        for &(c, _) in IDS {
+            for ch in km.chords(c) {
+                assert!(!all.iter().any(|&o| same(o, ch)), "{c:?} {ch:?}");
+                all.push(ch);
+            }
+        }
+    }
+
+    /// Every one of Rex's new chords can be rebound and unbound in `keybindings.json`: the
+    /// rebound command takes the file's chord alone (twins dropped), the default chord is free.
+    #[test]
+    fn rex_chords_rebind_and_unbind() {
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::NONE
+        };
+        for c in [
+            Command::NewTab,
+            Command::ChangeWorktree,
+            Command::OpenLauncher,
+            Command::ToggleSidebar,
+            Command::ToggleToolbarLayout,
+            Command::CloseTab,
+            Command::MarkTabUnread,
+        ] {
+            let id = id_of(c).unwrap();
+            let old = default_chord(c).unwrap();
+            let km = Keymap::from_json(&format!(
+                r#"[{{ "command": "{id}", "keys": "ctrl-alt-f9" }}]"#
+            ));
+            assert!(km.warnings().is_empty(), "{id}: {:?}", km.warnings());
+            assert_eq!(km.chords(c), vec![(Key::F9, ctrl_alt)], "{id}");
+            assert_eq!(km.command_on(old), None, "{id}");
+            assert_eq!(km.hint(Platform::Mac, c), "⌃⌥F9", "{id}");
+            let km = Keymap::from_json(&format!(r#"[{{ "command": "{id}", "keys": null }}]"#));
+            assert!(km.chords(c).is_empty(), "{id}");
+            assert_eq!(km.hint(Platform::Mac, c), "", "{id}");
+        }
     }
 
     /// G5 (Rex's Show Next / Previous Tab): ⌃Tab and ⌃⇧Tab are twins of ⌘⇧] and ⌘⇧[ in
@@ -814,10 +934,14 @@ mod tests {
 
     #[test]
     fn a_rebound_command_drops_its_alternatives() {
-        let km = Keymap::from_json(r#"[{ "command": "open_launcher", "keys": "cmd-p" }]"#);
-        assert_eq!(km.chords(Command::OpenLauncher), vec![(Key::P, cmd())]);
+        let km = Keymap::from_json(r#"[{ "command": "toggle_sidebar", "keys": "cmd-alt-s" }]"#);
+        let alt = Modifiers { alt: true, ..cmd() };
+        assert_eq!(km.chords(Command::ToggleSidebar), vec![(Key::S, alt)]);
+        assert_eq!(km.command_on((Key::B, cmd())), None);
         // Naming the default chord keeps it as it was.
-        let km = Keymap::from_json(r#"[{ "command": "open_launcher", "keys": "cmd-t" }]"#);
+        let km = Keymap::from_json(r#"[{ "command": "toggle_sidebar", "keys": "cmd-/" }]"#);
+        assert_eq!(km, Keymap::default());
+        let km = Keymap::from_json(r#"[{ "command": "open_launcher", "keys": "cmd-shift-p" }]"#);
         assert_eq!(km, Keymap::default());
     }
 
@@ -837,7 +961,7 @@ mod tests {
         assert_eq!(km.chord(Command::AddRepo), Some((Key::O, shift_cmd())));
         assert_eq!(
             km.chord(Command::ZoomPane),
-            chord_for(Platform::Mac, Command::ZoomPane)
+            default_chord(Command::ZoomPane)
         );
         assert_eq!(km.warnings().len(), 6, "{:?}", km.warnings());
         let line = km.warning().unwrap();
@@ -859,21 +983,23 @@ mod tests {
             assert_eq!(km.warnings().len(), 1, "{text}");
             assert!(km.warning().is_some());
             for &(c, _) in IDS {
-                assert_eq!(km.chord(c), chord_for(Platform::Mac, c));
+                assert_eq!(km.chord(c), default_chord(c));
             }
         }
     }
 
     #[test]
     fn the_later_claim_wins_a_chord() {
-        // A file chord over a default one: the default command loses it.
-        let km = Keymap::from_json(r#"[{ "command": "close_pane", "keys": "cmd-shift-w" }]"#);
-        assert_eq!(km.chord(Command::ClosePane), Some((Key::W, shift_cmd())));
-        assert_eq!(km.chord(Command::CloseTab), None);
-        assert_eq!(km.hint(Platform::Mac, Command::CloseTab), "");
+        let alt = Modifiers { alt: true, ..cmd() };
+        // A file chord over a default one: the default command loses it, and its twin left
+        // (⇧⌘W) becomes the chord it is known by.
+        let km = Keymap::from_json(r#"[{ "command": "close_pane", "keys": "cmd-alt-w" }]"#);
+        assert_eq!(km.chord(Command::ClosePane), Some((Key::W, alt)));
+        assert_eq!(km.chord(Command::CloseTab), Some((Key::W, shift_cmd())));
+        assert_eq!(km.hint(Platform::Mac, Command::CloseTab), "⇧⌘W");
         assert_eq!(
             km.warnings(),
-            &["cmd-shift-w moved from close_tab to close_pane".to_owned()]
+            &["cmd-alt-w moved from close_tab to close_pane".to_owned()]
         );
         // A swap names both: no conflict left, no warning.
         let km = Keymap::from_json(
@@ -882,6 +1008,7 @@ mod tests {
         );
         assert!(km.warnings().is_empty(), "{:?}", km.warnings());
         assert_eq!(km.chord(Command::CloseTab), Some((Key::W, cmd())));
+        assert_eq!(km.chord(Command::ClosePane), Some((Key::W, shift_cmd())));
         // Two entries on one chord: the later wins.
         let km = Keymap::from_json(
             r#"[{ "command": "add_repo", "keys": "cmd-y" },
@@ -893,27 +1020,27 @@ mod tests {
             km.warnings(),
             &["cmd-y moved from add_repo to new_worktree".to_owned()]
         );
-        // The main chord taken, a twin left becomes the chord: ⌘K still opens the launcher.
-        let km = Keymap::from_json(r#"[{ "command": "new_tab", "keys": "cmd-t" }]"#);
-        assert_eq!(km.chord(Command::NewTab), Some((Key::T, cmd())));
-        assert_eq!(km.chord(Command::OpenLauncher), Some((Key::K, cmd())));
-        assert_eq!(km.chords(Command::OpenLauncher), vec![(Key::K, cmd())]);
-        assert_eq!(km.hint(Platform::Mac, Command::OpenLauncher), "⌘K");
+        // The main chord taken, a twin left becomes the chord: ⌘B still toggles the sidebar.
+        let km = Keymap::from_json(r#"[{ "command": "new_tab", "keys": "cmd-/" }]"#);
+        assert_eq!(km.chord(Command::NewTab), Some((Key::Slash, cmd())));
+        assert_eq!(km.chord(Command::ToggleSidebar), Some((Key::B, cmd())));
+        assert_eq!(km.chords(Command::ToggleSidebar), vec![(Key::B, cmd())]);
+        assert_eq!(km.hint(Platform::Mac, Command::ToggleSidebar), "⌘B");
         assert_eq!(
             km.warnings(),
-            &["cmd-t moved from open_launcher to new_tab".to_owned()]
+            &["cmd-/ moved from toggle_sidebar to new_tab".to_owned()]
         );
         // Both taken: no chord left.
         let km = Keymap::from_json(
-            r#"[{ "command": "new_tab", "keys": "cmd-t" },
-                { "command": "add_repo", "keys": "cmd-k" }]"#,
+            r#"[{ "command": "new_tab", "keys": "cmd-/" },
+                { "command": "add_repo", "keys": "cmd-b" }]"#,
         );
-        assert_eq!(km.chord(Command::OpenLauncher), None);
-        assert!(km.chords(Command::OpenLauncher).is_empty());
-        // A default alternative (⌘K opens the launcher) is taken too; ⌘T stays.
-        let km = Keymap::from_json(r#"[{ "command": "toggle_sidebar", "keys": "cmd-k" }]"#);
-        assert_eq!(km.chords(Command::OpenLauncher), vec![(Key::T, cmd())]);
-        assert_eq!(km.chord(Command::ToggleSidebar), Some((Key::K, cmd())));
+        assert_eq!(km.chord(Command::ToggleSidebar), None);
+        assert!(km.chords(Command::ToggleSidebar).is_empty());
+        // A default alternative (⌘B toggles the sidebar) is taken too; ⌘/ stays.
+        let km = Keymap::from_json(r#"[{ "command": "change_worktree", "keys": "cmd-b" }]"#);
+        assert_eq!(km.chords(Command::ToggleSidebar), vec![(Key::Slash, cmd())]);
+        assert_eq!(km.chord(Command::ChangeWorktree), Some((Key::B, cmd())));
         assert_eq!(km.warnings().len(), 1);
     }
 
@@ -980,7 +1107,7 @@ mod tests {
         let km = Keymap::load(dir.path());
         assert_eq!(km.warnings().len(), 1, "{:?}", km.warnings());
         for &(c, _) in IDS {
-            assert_eq!(km.chord(c), chord_for(Platform::Mac, c), "{c:?}");
+            assert_eq!(km.chord(c), default_chord(c), "{c:?}");
         }
         let line = km.warning().unwrap();
         assert!(

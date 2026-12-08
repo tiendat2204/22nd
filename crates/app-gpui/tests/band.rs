@@ -86,7 +86,7 @@ fn dialog_blocks_shortcuts_and_typing() {
     h.command(Command::AddRepoByPath);
     assert!(h.core(|c| matches!(c.dialog, Some(Dialog::AddRepo { .. }))));
     h.command(Command::OpenLauncher);
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p cmd-k cmd-t");
     h.type_text("z");
     assert!(h.core(|c| c.launcher.is_none()), "the launcher stays shut");
     assert_eq!(h.groups()[0].1, 1, "no tab opened");

@@ -634,7 +634,7 @@ fn a_drop_closes_the_launcher_as_an_outside_press() {
     assert_eq!(focused_group(&mut h), ids[0]);
     let left = active_session(&mut h, ids[0]);
     let right = active_session(&mut h, ids[1]);
-    h.keys("cmd-t");
+    h.keys("cmd-shift-p");
     assert!(h.core(|c| c.launcher.is_some()));
     let (l, r0) = (written_to(&h, left), written_to(&h, right).len());
     let to = body_of(&mut h, ids[1]).center();

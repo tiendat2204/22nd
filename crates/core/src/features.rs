@@ -53,6 +53,9 @@ pub struct Features {
     /// picker) instead of opening the path band; the palette's Add repo by path… opens the
     /// band. Picked folders go through [`crate::workspace::WorkspaceCore::add_picked_repos`].
     pub folder_picker: bool,
+    /// Rex batch 2 (G17): ⇧⌘S swaps the sidebar layout and the horizontal tabs (Toggle
+    /// Toolbar Layout).
+    pub toolbar_layout: bool,
 }
 
 impl Features {
@@ -77,6 +80,7 @@ impl Features {
         standard_chords: false,
         autobalance_splits: false,
         folder_picker: false,
+        toolbar_layout: false,
     };
 
     /// The gpui app's set: everything on (Codex hooks stay a separate opt-in, see S9).
@@ -100,6 +104,7 @@ impl Features {
         standard_chords: true,
         autobalance_splits: true,
         folder_picker: true,
+        toolbar_layout: true,
     };
 
     /// Whether `c` may act: every command but the gpui-only ones always may; those only
@@ -130,6 +135,9 @@ impl Features {
             Command::RenameTab | Command::RenamePane => self.full_palette,
             // Palette-only: the path band, once Add repo opens the folder picker.
             Command::AddRepoByPath => self.folder_picker,
+            // G15: ⌘K's worktree picker is the full palette's launcher in another mode.
+            Command::ChangeWorktree => self.full_palette,
+            Command::ToggleToolbarLayout => self.toolbar_layout,
             c if GPUI_ONLY.contains(&c) => false,
             _ => true,
         }
@@ -157,7 +165,7 @@ mod tests {
     /// nothing else does (the `GPUI_ONLY` fallback arm answers false).
     #[test]
     fn gpui_only_commands_each_have_a_flag() {
-        let singles: Vec<Features> = (0..19)
+        let singles: Vec<Features> = (0..20)
             .map(|i| {
                 let mut f = Features::NONE;
                 let flags = [
@@ -180,6 +188,7 @@ mod tests {
                     &mut f.standard_chords,
                     &mut f.autobalance_splits,
                     &mut f.folder_picker,
+                    &mut f.toolbar_layout,
                 ];
                 *flags.into_iter().nth(i).unwrap() = true;
                 f

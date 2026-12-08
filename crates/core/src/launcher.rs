@@ -4,6 +4,10 @@
 //! the quick-open list (Terminal, and Claude / Codex when installed) whose `›` opens a submenu
 //! to pick the account to run with.
 //!
+//! Picker mode (Rex's ⌘K Change Session…, G15: [`Launcher::picker`]): the same popup lists
+//! the worktrees in sidebar order, each followed by its tabs, the current worktree marked ✓,
+//! and New worktree last ([`worktree_picker_rows`]).
+//!
 //! Drawing is each frontend's business; [`Launcher::key`] only reports [`Outcome`]s.
 
 use std::path::PathBuf;
@@ -141,6 +145,8 @@ pub struct Input {
     pub worktrees: Vec<Entry>,
     /// Every tool with its accounts; only the installed ones are offered.
     pub tools: Vec<ToolState>,
+    /// The selected worktree (the picker marks it ✓ and starts on it).
+    pub current: Option<PathBuf>,
 }
 
 /// One visible row.
@@ -318,6 +324,8 @@ pub struct RowsOptions {
     /// Commands shown under another label than their list's (the state of a toggle:
     /// "Unmute tab" while the focused tab is muted).
     pub relabel: Vec<(Command, &'static str)>,
+    /// The worktree picker (⌘K, G15): [`worktree_picker_rows`] instead of the sections.
+    pub picker: bool,
 }
 
 impl Default for RowsOptions {
@@ -329,8 +337,78 @@ impl Default for RowsOptions {
             status_first: false,
             keymap: None,
             relabel: Vec::new(),
+            picker: false,
         }
     }
+}
+
+/// The picker's mark on the current worktree (its hint column).
+pub const CURRENT_MARK: &str = "✓";
+/// The picker's last row.
+pub const NEW_WORKTREE_LABEL: &str = "New worktree";
+
+/// The worktree picker's rows (Rex's Change Session…, G15): each worktree (section
+/// WORKTREES, the current one marked [`CURRENT_MARK`]) followed by its tabs (section TABS),
+/// in `input`'s order; then New worktree (section COMMANDS, with its hint from `o.keymap`).
+/// A query keeps the order and lists what matches (a tab by its label, its name or its
+/// place); New worktree always stays, so a query nothing matches leaves it to Enter ("Filter
+/// or create…"). Empty query: the current worktree scores 1 (Enter stays where you are).
+pub fn worktree_picker_rows(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
+    let query = query.trim();
+    let hit = |e: &Entry| -> Option<i32> {
+        if query.is_empty() {
+            return Some(0);
+        }
+        let by_alias = (!e.alias.is_empty())
+            .then(|| score_entry(query, &e.alias, &e.detail))
+            .flatten();
+        score_entry(query, &e.label, &e.detail).max(by_alias)
+    };
+    let mut out = Vec::new();
+    for wt in &input.worktrees {
+        let Target::Worktree(path) = &wt.target else {
+            continue;
+        };
+        let current = input.current.as_ref() == Some(path);
+        if let Some(score) = hit(wt) {
+            let mut entry = wt.clone();
+            if current {
+                CURRENT_MARK.clone_into(&mut entry.hint);
+            }
+            out.push(Row {
+                section: Section::Worktrees,
+                score: score + i32::from(current && query.is_empty()),
+                tool: None,
+                entry,
+            });
+        }
+        for tab in input
+            .tabs
+            .iter()
+            .filter(|t| matches!(&t.target, Target::Tab { worktree, .. } if worktree == path))
+        {
+            if let Some(score) = hit(tab) {
+                out.push(Row {
+                    section: Section::Tabs,
+                    score,
+                    tool: None,
+                    entry: tab.clone(),
+                });
+            }
+        }
+    }
+    let new = command_entries_with(
+        &[(Command::NewWorktree, NEW_WORKTREE_LABEL)],
+        o.keymap.as_deref(),
+    );
+    out.extend(new.into_iter().map(|entry| Row {
+        section: Section::Commands,
+        // Under every match: Enter takes it only when nothing else is listed.
+        score: i32::MIN / 4,
+        tool: None,
+        entry,
+    }));
+    out
 }
 
 /// Where a tab's state sorts when tabs needing the owner come first: Wait, Error, Done, then
@@ -354,6 +432,9 @@ pub fn rows(query: &str, input: &Input) -> Vec<Row> {
 /// best matches, best first (`status_first`: a tie goes to the tab needing the owner more), in
 /// the order QUICK OPEN, TABS, WORKTREES, COMMANDS, SETTINGS.
 pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
+    if o.picker {
+        return worktree_picker_rows(query, input, o);
+    }
     let query = query.trim();
     let tool_of = |e: &Entry| match e.target {
         Target::Quick(Quick::Agent(t)) => Some(t),
@@ -472,6 +553,8 @@ pub enum LauncherKey {
 pub struct Launcher {
     /// The search query, or a prompt's text.
     query: String,
+    /// The worktree picker (⌘K, G15) instead of the full launcher.
+    picker: bool,
     /// Open as a text prompt (G6) instead of the search launcher.
     prompt: Option<Prompt>,
     sel: usize,
@@ -491,6 +574,7 @@ impl Launcher {
     pub fn new(anchor: Rect) -> Self {
         Launcher {
             query: String::new(),
+            picker: false,
             prompt: None,
             sel: 0,
             sub: None,
@@ -500,6 +584,19 @@ impl Launcher {
             popup: Rect::NOTHING,
             sub_rect: Rect::NOTHING,
         }
+    }
+
+    /// The launcher as the worktree picker (⌘K, Rex's Change Session…, G15).
+    pub fn picker(anchor: Rect) -> Self {
+        Launcher {
+            picker: true,
+            ..Launcher::new(anchor)
+        }
+    }
+
+    /// Open as the worktree picker.
+    pub fn is_picker(&self) -> bool {
+        self.picker
     }
 
     /// The launcher as a text prompt (G6), its text prefilled with `prompt.value`.
@@ -786,6 +883,7 @@ mod tests {
                 entry(Target::Worktree("/r/app-x".into()), "feature-x", "app"),
             ],
             tools: Vec::new(),
+            current: None,
         }
     }
 
@@ -1103,6 +1201,7 @@ mod tests {
             ],
             worktrees: Vec::new(),
             tools: Vec::new(),
+            current: None,
         }
     }
 
@@ -1122,6 +1221,7 @@ mod tests {
             status_first: true,
             keymap: None,
             relabel: Vec::new(),
+            picker: false,
         }
     }
 

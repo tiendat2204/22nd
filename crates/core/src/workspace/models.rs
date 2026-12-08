@@ -384,11 +384,14 @@ impl WorkspaceCore {
             .filter(|m| !m.is_empty())
     }
 
-    /// What the launcher searches: every worktree's tabs, the worktrees, the tools.
+    /// What the launcher searches: every worktree's tabs, the worktrees, the tools. The
+    /// worktree picker (⌘K, G15) keeps the sidebar order; the launcher puts the selected
+    /// worktree first.
     pub fn launcher_input(&self) -> launcher::Input {
         let mut order = self.worktree_order();
+        let picker = self.launcher.as_ref().is_some_and(|l| l.is_picker());
         // The selected worktree's tabs first, then the rest in sidebar order.
-        if let Some(sel) = &self.layout.selected {
+        if let Some(sel) = self.layout.selected.as_ref().filter(|_| !picker) {
             order.retain(|p| p != sel);
             order.insert(0, sel.clone());
         }
@@ -444,6 +447,7 @@ impl WorkspaceCore {
             tabs,
             worktrees,
             tools: self.accounts.states(),
+            current: self.layout.selected.clone(),
         }
     }
 
