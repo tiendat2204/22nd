@@ -436,8 +436,9 @@ fn interface_changes_apply_live_and_persist() {
         !h.read(|root, cx| root.theme(cx).dark),
         "the main window's theme follows at once"
     );
-    h.click_on("tab-bar-position-seg-1");
-    assert_eq!(settings(&mut h).tab_bar_position, TabBarPosition::Left);
+    // Left is the gpui default (Rex UI G1): pick Above.
+    h.click_on("tab-bar-position-seg-0");
+    assert_eq!(settings(&mut h).tab_bar_position, TabBarPosition::Above);
     h.click_on("tab-bar-behaviour-dd-trigger");
     h.click_on("tab-bar-behaviour-dd-opt-1");
     assert_eq!(settings(&mut h).tab_bar_behaviour, Visibility::OnHover);
@@ -446,7 +447,11 @@ fn interface_changes_apply_live_and_persist() {
     h.advance_synced(SAVE_DEBOUNCE + Duration::from_millis(50));
     let saved = Settings::load(&h.paths().root);
     assert_eq!(saved.scheme, Scheme::Light);
-    assert_eq!(saved.tab_bar_position, TabBarPosition::Left);
+    assert_eq!(saved.tab_bar_position, TabBarPosition::Above);
+    assert!(
+        saved.rex_layout,
+        "the adoption is recorded with the first save"
+    );
     assert_eq!(saved.tab_bar_behaviour, Visibility::OnHover);
     let leftovers: Vec<_> = std::fs::read_dir(&h.paths().root)
         .unwrap()

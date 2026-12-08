@@ -101,7 +101,7 @@ fn settings_view(h: &mut Harness) -> Option<gpui::Entity<SettingsView>> {
 /// reaches any PTY until the terminal has the keyboard again.
 #[test]
 fn launcher_then_find_then_settings_keep_keys_apart() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let ids = three_shells(&mut h);
     let main = h.main_handle().unwrap();
     let pane = focused_session(&mut h);
@@ -196,7 +196,7 @@ fn stopped(h: &Harness) -> Vec<SessionId> {
 /// band asks about the moved tab, and confirming stops that tab's session and no other.
 #[test]
 fn drag_tab_then_close_confirm_targets_the_moved_tab() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::NewTab);
     wait_sessions(&mut h, 2);
@@ -257,7 +257,7 @@ fn drag_tab_then_close_confirm_targets_the_moved_tab() {
 /// its exact word; nothing composed in one shows up in another or in any other PTY.
 #[test]
 fn telex_in_launcher_find_and_terminal() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let ids = three_shells(&mut h);
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
@@ -300,7 +300,7 @@ fn telex_in_launcher_find_and_terminal() {
 /// Harness time (root, shell or any terminal).
 #[test]
 fn idle_renders_stay_flat() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let ids = three_shells(&mut h);
     // A second tab, in front: its shell works; the first tab's first pane shows 40 %.
     h.command(Command::NewTab);
@@ -364,7 +364,7 @@ fn idle_renders_stay_flat() {
 /// workspace: no window renders over 10 s of Harness time.
 #[test]
 fn idle_with_settings_on_accounts_stays_flat() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     three_shells(&mut h);
     // A fixed wall clock: the page draws again when its minute moves on, and a real minute
     // boundary must not land in the measurement.
@@ -390,7 +390,7 @@ fn idle_with_settings_on_accounts_stays_flat() {
 /// back beside its neighbour with the same session, which nothing killed.
 #[test]
 fn close_pane_then_cmd_shift_t_brings_it_back() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitRight);
     h.wait_core("two panes", |c| {
@@ -474,7 +474,7 @@ impl BadgeSink for Badges {
 /// window is in the background; the fake notifier and a recording badge sink stand in for the
 /// system's. Returns them and the blocked session.
 fn blocked_away(msg: &str) -> (Harness, Arc<FakeNotifier>, Rc<RefCell<Badges>>, SessionId) {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let notifier = Arc::new(FakeNotifier::default());
     let glue = Rc::new(RefCell::new(Some(NotifyGlue::new(
         NotifyConfig::default(),
@@ -604,7 +604,7 @@ fn wait_written(h: &mut Harness, mark: usize, id: SessionId, want: &[u8]) {
 /// the same session, focused, and typing reaches that session: nothing was killed or spawned.
 #[test]
 fn undo_close_round_trip_keeps_session() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     three_shells(&mut h);
     let closed = focused_session(&mut h);
     let before = h.core(tab_leaves);
@@ -698,7 +698,7 @@ fn sessions_by_pane(c: &WorkspaceCore) -> BTreeMap<PaneId, SessionId> {
 /// nothing is killed or typed.
 #[test]
 fn rebuild_after_epoch_change_keeps_splits() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let tree = twenty2nd_core::test_env::tempdir();
     let (ws, app) = real_ws(tree.path());
     h.open_workspace(ws);
@@ -791,7 +791,7 @@ fn settings(h: &mut Harness) -> twenty2nd_core::prefs::settings::Settings {
 /// reaches a PTY on the way.
 #[test]
 fn palette_toggle_setting_then_activity_then_back() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     let a = focused_session(&mut h);
     h.command(Command::NextWorktree);
@@ -845,7 +845,7 @@ fn palette_toggle_setting_then_activity_then_back() {
 /// Best Fit adds a pane that takes the focus and the typing.
 #[test]
 fn palette_only_pane_commands_type_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let ids = three_shells(&mut h);
     let focused = focused_session(&mut h);
     let mark = h.backend().calls().len();
@@ -903,7 +903,7 @@ fn palette_only_pane_commands_type_nothing() {
 /// full screen; the terminal still types afterwards.
 #[test]
 fn no_keys_reach_ptys_from_new_chords() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     three_shells(&mut h);
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
@@ -1020,7 +1020,7 @@ fn no_keys_reach_ptys_from_new_chords() {
 /// G5: ⌃Tab and ⌃⇧Tab step through the tabs as ⌘⇧] and ⌘⇧[ do, and never type a Tab.
 #[test]
 fn ctrl_tab_steps_tabs_and_types_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     wait_sessions(&mut h, 1);
     h.command(Command::NewTab);
@@ -1052,7 +1052,7 @@ fn ctrl_tab_steps_tabs_and_types_nothing() {
 /// A chord bound to a command in keybindings.json runs the command and types nothing.
 #[test]
 fn text_edit_keys_reach_the_focused_pty() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     three_shells(&mut h);
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
@@ -1088,7 +1088,7 @@ fn text_edit_keys_reach_the_focused_pty() {
 /// input. That lag made the first press look swallowed.)
 #[test]
 fn a_chord_bound_by_a_chord_run_reload_works_at_once() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     let file = h.paths().root.join("keybindings.json");
     std::fs::write(
@@ -1117,7 +1117,7 @@ fn a_chord_bound_by_a_chord_run_reload_works_at_once() {
 /// notice; no PTY sees a byte.
 #[test]
 fn copy_debug_info_fills_the_clipboard() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.set_clipboard("before");
     let mark = h.backend().calls().len();

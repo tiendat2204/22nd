@@ -51,7 +51,7 @@ fn two_groups(h: &mut Harness) {
 
 #[test]
 fn focus_moves_between_groups_and_the_status_line_follows() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     assert_eq!(focused_group(&mut h), ids[1]);
@@ -89,7 +89,7 @@ fn focus_moves_between_groups_and_the_status_line_follows() {
 
 #[test]
 fn closing_a_group_moves_its_tabs_and_stops_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let second = group_ids(&mut h)[1];
     let kills = |h: &Harness| {
@@ -115,7 +115,7 @@ fn h_button(h: &mut Harness, name: &str) -> Rect {
 
 #[test]
 fn closing_the_last_tab_of_a_group_collapses_it() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     h.command(Command::CloseTab);
     h.wait_core("the group collapses", |c| {
@@ -127,7 +127,7 @@ fn closing_the_last_tab_of_a_group_collapses_it() {
 
 #[test]
 fn group_dividers_resize_and_stay_clamped() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let div = h
         .frame()
@@ -166,7 +166,7 @@ fn group_dividers_resize_and_stay_clamped() {
 
 #[test]
 fn divider_drag_in_gap_resizes() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitRight);
     wait_sessions(&mut h, 2);
@@ -190,7 +190,7 @@ fn divider_drag_in_gap_resizes() {
 
 #[test]
 fn click_in_gap_selects_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitRight);
     wait_sessions(&mut h, 2);
@@ -215,7 +215,7 @@ fn click_in_gap_selects_nothing() {
 
 #[test]
 fn zoom_command_shows_only_the_focused_pane() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitRight);
     wait_sessions(&mut h, 2);
@@ -236,7 +236,7 @@ fn zoom_command_shows_only_the_focused_pane() {
 
 #[test]
 fn exited_zoomed_session_clears_zoom() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::SplitRight);
     wait_sessions(&mut h, 2);
@@ -257,7 +257,7 @@ fn exited_zoomed_session_clears_zoom() {
 
 #[test]
 fn one_pane_tab_has_no_maximize() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     let p = h.frame().panes[0].pane;
     let names: Vec<String> = h.frame().buttons.iter().map(|b| b.0.clone()).collect();
@@ -271,7 +271,7 @@ fn one_pane_tab_has_no_maximize() {
 
 #[test]
 fn toggle_button_hides_and_shows_sidebar() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     assert!(!h.core(|c| c.sidebar_hidden()));
     h.click_on("sidebar-toggle");
@@ -293,7 +293,7 @@ fn toggle_button_hides_and_shows_sidebar() {
 
 #[test]
 fn hidden_sidebar_keeps_traffic_lights_room() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::ToggleSidebar);
     let l = h.layout();
@@ -322,7 +322,7 @@ fn hidden_sidebar_keeps_traffic_lights_room() {
 /// + at its right edge while the sidebar shows.
 #[test]
 fn title_cell_has_only_the_lights_and_the_toggle() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     for hidden in [false, true] {
         if hidden {
@@ -371,7 +371,7 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 
 #[test]
 fn drag_region_excludes_buttons_in_every_position() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let positions = [
         TabBarPosition::Above,
@@ -411,7 +411,7 @@ fn drag_region_excludes_buttons_in_every_position() {
 /// UX1 bug B: a short title in a wide bar is never cut (the base screenshot showed `z…`).
 #[test]
 fn short_titles_in_a_wide_bar_are_whole() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     for n in 2..=3 {
         h.command(Command::NewTab);
@@ -434,7 +434,7 @@ fn short_titles_in_a_wide_bar_are_whole() {
 
 #[test]
 fn many_tabs_shrink_to_min_without_overlap() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     for n in 2..=12 {
         h.command(Command::NewTab);
@@ -478,7 +478,7 @@ fn many_tabs_shrink_to_min_without_overlap() {
 
 #[test]
 fn bar_buttons_degrade_to_a_menu_but_never_vanish() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     h.command(Command::SplitGroupRight);
     wait_sessions(&mut h, 3);
@@ -510,7 +510,7 @@ fn bar_buttons_degrade_to_a_menu_but_never_vanish() {
 
 #[test]
 fn hidden_bars_keep_a_12px_drag_strip() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.set_settings(|s| s.tab_bar_behaviour = Visibility::Hidden);
     let l = h.layout();
@@ -530,31 +530,30 @@ fn hidden_bars_keep_a_12px_drag_strip() {
     assert_eq!(active, 0);
 }
 
+/// Rex UI G1: Left and Right were vertical capsule columns; they are the sidebar layout now
+/// and draw no bar at all (the tabs are the sidebar's rows).
 #[test]
-fn left_and_right_stack_capsules_vertically() {
-    let mut h = Harness::new();
+fn left_and_right_draw_no_capsule_column() {
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::NewTab);
     wait_sessions(&mut h, 2);
     for p in [TabBarPosition::Left, TabBarPosition::Right] {
         h.set_settings(|s| s.tab_bar_position = p);
         let g = h.layout().groups[0].clone();
-        let bar = g.bar.unwrap();
-        assert!(bar.vertical);
-        let (a, b) = (bar.tabs[0].visible, bar.tabs[1].visible);
-        assert_eq!(a.min.x, b.min.x, "{p:?}: one column");
-        assert!(b.min.y >= a.max.y, "{p:?}: stacked");
-        match p {
-            TabBarPosition::Left => assert!(bar.rect.max.x <= g.body.min.x + 0.5),
-            _ => assert!(bar.rect.min.x >= g.body.max.x - 0.5),
-        }
-        assert!(bar.new_plate.is_some(), "{p:?}: the + sits in the footer");
+        assert!(g.bar.is_none(), "{p:?}: no bar");
+        assert_eq!(
+            g.body.min.x,
+            h.layout().column.min.x,
+            "{p:?}: the body takes the column"
+        );
+        assert_eq!(g.body.max.x, h.layout().column.max.x, "{p:?}");
     }
 }
 
 #[test]
 fn program_plate_is_neutral_and_glyph_follows_tab_icons() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.command(Command::NewTab);
     wait_sessions(&mut h, 2);
@@ -586,7 +585,7 @@ fn program_plate_is_neutral_and_glyph_follows_tab_icons() {
 /// to the pane.
 #[test]
 fn bar_menu_takes_the_keyboard_and_esc_closes_it() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     h.command(Command::SplitGroupRight);
     wait_sessions(&mut h, 3);
@@ -631,7 +630,7 @@ fn bar_menu_takes_the_keyboard_and_esc_closes_it() {
 /// the keyboard back instead of every pane staying locked out.
 #[test]
 fn bar_menu_closes_when_the_bar_widens() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     h.command(Command::SplitGroupRight);
     wait_sessions(&mut h, 3);
@@ -669,7 +668,7 @@ fn bar_menu_closes_when_the_bar_widens() {
 /// click went with it), and the pane gets the keyboard back.
 #[test]
 fn sidebar_menu_closes_when_the_sidebar_hides() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     h.activate_window();
     assert!(h.has_element("wt:main"), "the rig's worktree row");
@@ -721,7 +720,7 @@ fn bar_eyes_and_launchers(h: &mut Harness) -> Vec<String> {
 
 #[test]
 fn title_tools_at_sidebar_right_edge() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     let cell = h.layout().frame.title_cell;
     let want = title_tools_rects(cell, PLACED_LIGHTS_ROOM).expect("room beside the toggle");
@@ -746,13 +745,13 @@ fn title_tools_at_sidebar_right_edge() {
 
 #[test]
 fn bar_loses_eye_and_launcher_when_title_has_them() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
-    for p in [
-        TabBarPosition::Above,
-        TabBarPosition::Below,
-        TabBarPosition::Left,
-    ] {
+    // Left draws no bars (Rex UI G1): its title cell still has the tools.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    assert!(h.frame().button(TITLE_TOOLS[0]).is_some());
+    assert!(h.layout().groups.iter().all(|g| g.bar.is_none()));
+    for p in [TabBarPosition::Above, TabBarPosition::Below] {
         h.set_settings(|s| s.tab_bar_position = p);
         assert!(h.frame().button(TITLE_TOOLS[0]).is_some(), "{p:?}");
         assert_eq!(
@@ -784,7 +783,7 @@ fn bar_loses_eye_and_launcher_when_title_has_them() {
 
 #[test]
 fn hidden_sidebar_restores_bar_buttons() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     set_sidebar(&mut h, true);
     let corner = *group_ids(&mut h).last().unwrap();
@@ -800,12 +799,19 @@ fn hidden_sidebar_restores_bar_buttons() {
             "{tool}"
         );
     }
-    // The title strip (bars at the side) gets them back too.
-    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    // The title strip (bars Below) gets them back too.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Below);
     assert_eq!(
         bar_eyes_and_launchers(&mut h),
         ["strip-tool-changes", "strip-tool-launcher"]
     );
+    // Left (Rex §2): with the sidebar hidden only the lights and the toggle remain.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    assert_eq!(bar_eyes_and_launchers(&mut h), Vec::<String>::new());
+    for name in TITLE_TOOLS {
+        assert!(h.frame().button(name).is_none(), "{name}");
+    }
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Below);
     // Shown again: the title cell has them, the strip not.
     set_sidebar(&mut h, false);
     assert!(h.frame().button(TITLE_TOOLS[2]).is_some());
@@ -814,7 +820,7 @@ fn hidden_sidebar_restores_bar_buttons() {
 
 #[test]
 fn drag_region_excludes_title_tools() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     let cell = h.layout().frame.title_cell;
     let frame = h.frame();
@@ -842,7 +848,7 @@ fn drag_region_excludes_title_tools() {
 
 #[test]
 fn plus_opens_new_tab_in_focused_group() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     // The second group (focused after the split), not the fallback `GroupId(1)`.
     let second = group_ids(&mut h)[1];
@@ -862,4 +868,161 @@ fn plus_opens_new_tab_in_focused_group() {
     let launcher = h.button(TITLE_TOOLS[1]);
     h.click_rect(launcher);
     assert!(h.core(|c| c.launcher.is_some()), "⌘ opens the launcher");
+}
+
+/// Rex UI G1: the sidebar layout (Left) is the gpui default, and Left and Right draw no tab
+/// bars, no title strip and record no tab rects (the tabs are the sidebar's rows).
+#[test]
+fn sidebar_layout_is_the_default_and_draws_no_bars() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 3);
+    assert_eq!(
+        h.core(|c| c.prefs.tab_bar_position),
+        TabBarPosition::Left,
+        "the default"
+    );
+    for p in [TabBarPosition::Left, TabBarPosition::Right] {
+        h.set_settings(|s| s.tab_bar_position = p);
+        let layout = h.layout();
+        assert!(layout.strip.is_none(), "{p:?}: no title strip");
+        assert_eq!(layout.frame.tabbar.height(), 0.0, "{p:?}: no title row");
+        for g in &layout.groups {
+            assert!(g.bar.is_none(), "{p:?} {:?}: no bar", g.id);
+        }
+        let rects = h.core(|c| c.frame().tab_rects.clone());
+        assert!(
+            rects
+                .values()
+                .all(|r| r.visible.is_empty() && r.new_plate.is_none()),
+            "{p:?}: no tab rects {rects:?}"
+        );
+        let bars: Vec<String> = h
+            .frame()
+            .buttons
+            .iter()
+            .map(|b| b.0.clone())
+            .filter(|n| n.starts_with("bar-") || n.starts_with("strip-") || n.starts_with("tab-"))
+            .collect();
+        assert!(bars.is_empty(), "{p:?}: {bars:?}");
+    }
+    // Above keeps its bars.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Above);
+    assert!(h.layout().groups.iter().all(|g| g.bar.is_some()));
+}
+
+/// Rex UI G2 / G14: in Left the panes are cards from the window top: 7 pt margins (14 at the
+/// left while the sidebar is hidden), 7 pt gaps between panes and between groups, radius
+/// 12, no focus outline and inactive panes at 70 %.
+#[test]
+fn sidebar_layout_cards_keep_rex_margins_and_gaps() {
+    use twenty2nd_gpui::kit::radius::RADIUS_PANE;
+    use twenty2nd_gpui::shell::groups::{CARD_GAP, CARD_GUTTER, CARD_MARGIN};
+    assert_eq!((CARD_MARGIN, CARD_GAP, CARD_GUTTER), (7.0, 7.0, 14.0));
+    assert_eq!(RADIUS_PANE, 12.0);
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    h.command(Command::SplitRight);
+    wait_sessions(&mut h, 3);
+    for hidden in [false, true] {
+        set_sidebar(&mut h, hidden);
+        let layout = h.layout();
+        let f = layout.frame;
+        let mut panes: Vec<Rect> = h.frame().panes.iter().map(|p| p.rect).collect();
+        panes.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(panes.len(), 3);
+        let left = if hidden { CARD_GUTTER } else { CARD_MARGIN };
+        assert_eq!(panes[0].min.x, f.main.min.x + left, "hidden {hidden}");
+        for p in &panes {
+            assert_eq!(p.min.y, f.main.min.y + CARD_MARGIN, "from the window top");
+            assert_eq!(f.main.min.y, 0.0, "no title strip over the panes");
+            assert_eq!(p.max.y, f.main.max.y - CARD_MARGIN);
+        }
+        assert_eq!(panes[2].max.x, f.main.max.x - CARD_MARGIN);
+        for w in panes.windows(2) {
+            let gap = w[1].min.x - w[0].max.x;
+            assert!((gap - CARD_GAP).abs() < 0.01, "gap {gap}");
+        }
+    }
+    set_sidebar(&mut h, false);
+    let frame = h.frame();
+    assert!(frame.panes.iter().all(|p| p.outline.is_none()), "no ring");
+    let inactive: Vec<f32> = frame
+        .panes
+        .iter()
+        .filter(|p| !p.focused)
+        .map(|p| p.level)
+        .collect();
+    assert!(!inactive.is_empty());
+    assert!(
+        inactive.iter().all(|l| (l - 0.7).abs() < 1e-6),
+        "{inactive:?}"
+    );
+}
+
+/// Rex UI §2: with the sidebar hidden the title cell (lights and toggle) floats over the
+/// top-left card, unfilled; that card's header starts after it.
+#[test]
+fn hidden_sidebar_title_cell_shares_the_top_left_header() {
+    let mut h = Harness::new();
+    h.open_rig();
+    set_sidebar(&mut h, true);
+    let layout = h.layout();
+    let cell = layout.frame.title_cell;
+    assert!(layout.rex_frame);
+    let frame = h.frame();
+    assert!(
+        !frame.fills.iter().any(|f| f.0 == "title-cell"),
+        "the cell draws no fill over the pane"
+    );
+    let pane = &frame.panes[0];
+    assert!(pane.rect.intersects(cell), "the cell sits over the card");
+    let header = pane.header.as_ref().expect("a header");
+    assert!(
+        header.icon.min.x >= cell.max.x,
+        "{:?} vs {cell:?}",
+        header.icon
+    );
+    let toggle = frame.button("sidebar-toggle").unwrap().1;
+    assert!(toggle.max.x <= cell.max.x);
+}
+
+/// Rex UI G2: the window drags from the sidebar's title area and from the empty margin over
+/// the cards, never from a button.
+#[test]
+fn sidebar_layout_drags_from_the_title_area_and_the_top_margin() {
+    let mut h = Harness::new();
+    two_groups(&mut h);
+    for hidden in [false, true] {
+        set_sidebar(&mut h, hidden);
+        let layout = h.layout();
+        let frame = h.frame();
+        let cell = layout.frame.title_cell;
+        assert!(
+            frame.drag.iter().any(|d| overlaps(*d, cell)),
+            "hidden {hidden}: the title cell drags"
+        );
+        for g in &layout.groups {
+            let top = g.drag_top.expect("the top margin drags");
+            assert_eq!(top.min.y, 0.0);
+            assert_eq!(top.max.y, g.area.min.y);
+            assert!(
+                frame.drag.contains(&top),
+                "hidden {hidden}: the margin over {:?} drags",
+                g.id
+            );
+        }
+        for d in &frame.drag {
+            for (name, r, _) in &frame.buttons {
+                assert!(!overlaps(*d, *r), "drag {d:?} covers {name}");
+            }
+            for p in &frame.panes {
+                assert!(
+                    !overlaps(*d, p.rect) || overlaps(*d, cell),
+                    "drag over a pane"
+                );
+            }
+        }
+    }
 }

@@ -11,6 +11,14 @@
 //! `.cached()`, a reused frame would leave the cache stale. Keep the shell uncached, or move
 //! the writes to a prepaint that runs every frame.
 //!
+//! **Rex layout (Rex UI G1 / G2 / G14):** with the tabs Left or Right (the sidebar layout) no
+//! group draws a tab bar: the tabs are the sidebar's rows. On the Mac there is no title strip
+//! either: the main column runs from the window top, the title cell (traffic lights, toggle,
+//! eye / ⌘ / +) lives only over the sidebar, and the panes are cards
+//! [`CARD_MARGIN`] inside the column ([`CARD_GUTTER`] at the left while the sidebar is
+//! hidden), [`CARD_GAP`] apart. While the sidebar is hidden the title cell floats over the
+//! top-left pane, whose header then starts after it (§2). Above and Below keep their bars.
+//!
 //! The group layout follows spike 4 (each group laid out by core geometry, absolutely placed);
 //! no Zed workspace code is used.
 
@@ -27,10 +35,11 @@ use twenty2nd_core::models::tabs::{BarFocus, TabBarRects, TabInfo, TitleButtons}
 use twenty2nd_core::prefs::settings::{TabBarPosition, Visibility};
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::models::pane_metrics;
-use twenty2nd_core::workspace::panes::{Dir, PaneId};
+use twenty2nd_core::workspace::panes::{Dir, PaneId, DIVIDER};
 use twenty2nd_core::workspace::spawn::is_provisional;
 use twenty2nd_core::workspace::WorkspaceCore;
 use twenty2nd_design::theme::t;
+use twenty2nd_design::tokens::{LAYOUT_CARD_GAP, LAYOUT_CARD_GUTTER, LAYOUT_CARD_MARGIN};
 use twenty2nd_design::Rgba;
 use twenty2nd_proto::SessionId;
 
@@ -39,6 +48,75 @@ use super::tab_bar::{plan_bar, plan_strip, BarOpts, BarPlan, StripPlan};
 use super::UiState;
 use crate::tab_status::{tab_status, TabStatus};
 use crate::title_tools::{self, TitleTools};
+
+/// Rex layout: from the window edge (or the sidebar) to the pane cards.
+pub const CARD_MARGIN: f32 = LAYOUT_CARD_MARGIN;
+/// Rex layout: between two pane cards' outlines.
+pub const CARD_GAP: f32 = LAYOUT_CARD_GAP;
+/// Rex layout: the cards' left margin while the sidebar is hidden (the title cell's lights
+/// sit over the top-left card).
+pub const CARD_GUTTER: f32 = LAYOUT_CARD_GUTTER;
+
+/// The sidebar layout (Rex's Left): the tabs live in the sidebar and no group draws a bar.
+pub fn sidebar_layout(position: TabBarPosition) -> bool {
+    matches!(position, TabBarPosition::Left | TabBarPosition::Right)
+}
+
+/// Rex layout: where group `body`'s panes go. Along the `column`'s outer edges the cards keep
+/// [`CARD_MARGIN`] (`left` at the left edge); an edge that meets another group has none, the
+/// group divider is the gap there.
+pub fn card_area(body: Rect, column: Rect, left: f32) -> Rect {
+    let on = |edge: f32, of_column: f32, margin: f32| {
+        if (edge - of_column).abs() <= 0.5 {
+            margin
+        } else {
+            0.0
+        }
+    };
+    let min = pos2(
+        body.min.x + on(body.min.x, column.min.x, left),
+        body.min.y + on(body.min.y, column.min.y, CARD_MARGIN),
+    );
+    let max = pos2(
+        body.max.x - on(body.max.x, column.max.x, CARD_MARGIN),
+        body.max.y - on(body.max.y, column.max.y, CARD_MARGIN),
+    );
+    Rect::from_min_max(min, pos2(max.x.max(min.x), max.y.max(min.y)))
+}
+
+/// Rex layout: a card laid out by core geometry (its splits and group dividers are
+/// [`DIVIDER`] wide) grown into the dividers on its inner edges, so two cards sit
+/// [`CARD_GAP`] apart. `cards` is the area all the cards share; edges on it stay.
+pub fn card_rect(rect: Rect, cards: Rect) -> Rect {
+    let grow = ((DIVIDER - CARD_GAP) / 2.0).max(0.0);
+    let inner = |edge: f32, outer: f32| {
+        if (edge - outer).abs() <= 0.5 {
+            0.0
+        } else {
+            grow
+        }
+    };
+    Rect::from_min_max(
+        pos2(
+            rect.min.x - inner(rect.min.x, cards.min.x),
+            rect.min.y - inner(rect.min.y, cards.min.y),
+        ),
+        pos2(
+            rect.max.x + inner(rect.max.x, cards.max.x),
+            rect.max.y + inner(rect.max.y, cards.max.y),
+        ),
+    )
+}
+
+/// The margin between a group's `body` top and its cards' `area`, after the title `cell`
+/// when that floats over it.
+fn top_margin(body: Rect, area: Rect, cell: Option<Rect>) -> Rect {
+    let mut top = Rect::from_min_max(body.min, pos2(body.max.x, area.min.y));
+    if let Some(cell) = cell.filter(|c| c.intersects(top)) {
+        top.min.x = cell.max.x.min(top.max.x);
+    }
+    top
+}
 
 /// One divider's drag: which split it moves and the area that split divides.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +183,9 @@ pub struct GroupPlan {
     /// Where its panes go (the body inside the gap).
     pub area: Rect,
     pub content: Body,
+    /// Rex layout on the Mac: the margin over its cards at the window's top edge, which drags
+    /// the window (no title strip is there any more); it stops short of a floating title cell.
+    pub drag_top: Option<Rect>,
 }
 
 /// The whole frame's layout.
@@ -112,6 +193,9 @@ pub struct GroupPlan {
 pub struct Layout {
     pub frame: FrameLayout,
     pub sidebar_hidden: bool,
+    /// Rex layout on the Mac (G2): no title strip; the title cell is the sidebar's top, or
+    /// floats over the top-left card while the sidebar is hidden.
+    pub rex_frame: bool,
     /// The title strip over the main column while the bars are not the title row.
     pub strip: Option<StripPlan>,
     /// The column the groups share.
@@ -137,7 +221,14 @@ pub struct LayoutInput<'a> {
 pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> Layout {
     let prefs = core.prefs;
     let hidden = core.sidebar_hidden();
-    let strip_h = title_strip_height(prefs.tab_bar_behaviour, hidden);
+    // Rex UI G1 / G2: the sidebar layout draws no bars, and on the Mac no title strip.
+    let rex = sidebar_layout(prefs.tab_bar_position);
+    let rex_frame = rex && input.platform == Platform::Mac;
+    let strip_h = if rex_frame {
+        0.0
+    } else {
+        title_strip_height(prefs.tab_bar_behaviour, hidden)
+    };
     // The window places the traffic lights itself (`PLACED_LIGHTS_ORIGIN`): their room.
     let frame = frame_layout_room(
         input.window,
@@ -167,6 +258,9 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         .then_some(TitleButtons { changes_dot });
     let (strip, bar_row) = if title_row {
         (None, frame.tabbar)
+    } else if rex_frame {
+        let top = Rect::from_min_max(frame.main.min, pos2(frame.main.max.x, frame.main.min.y));
+        (None, top)
     } else {
         let strip = plan_strip(
             frame.tabbar,
@@ -184,11 +278,16 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
         Some(wt) => (wt.rects(column), wt.group_count()),
         None => (vec![(GroupId(1), column)], 1),
     };
-    let hidden_bars = prefs.tab_bar_behaviour == Visibility::Hidden;
-    let vertical = matches!(
-        prefs.tab_bar_position,
-        TabBarPosition::Left | TabBarPosition::Right
-    );
+    let hidden_bars = rex || prefs.tab_bar_behaviour == Visibility::Hidden;
+    // Rex layout: the cards' margins, the area they share, and the title cell floating over
+    // the top-left card while the sidebar is hidden.
+    let card_left = if rex_frame && hidden {
+        CARD_GUTTER
+    } else {
+        CARD_MARGIN
+    };
+    let cards = rex.then(|| card_area(column, column, card_left));
+    let floating_cell = (rex_frame && hidden).then_some(frame.title_cell);
     let mut groups = Vec::new();
     let mut geoms = Vec::new();
     for (id, rect) in rects {
@@ -234,7 +333,8 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
                 },
                 show_status: prefs.status_on_tabs,
                 icons: prefs.coloured_tab_icons,
-                vertical,
+                // Left / Right are the sidebar layout now: no group draws a vertical bar.
+                vertical: false,
                 shown: match prefs.tab_bar_behaviour {
                     Visibility::Always => true,
                     Visibility::Hidden => false,
@@ -262,8 +362,13 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
                 new_plate: b.new_plate,
             });
         core.frame_mut().tab_rects.insert(id, rects);
-        let area = pane_area(body, column, bar);
-        let content = body_content(core, input, id, focused, area, ui);
+        let area = if rex {
+            card_area(body, column, card_left)
+        } else {
+            pane_area(body, column, bar)
+        };
+        let rex_cards = cards.map(|c| (c, floating_cell));
+        let content = body_content(core, input, id, focused, area, rex_cards, ui);
         geoms.push(GroupGeom {
             id,
             bar,
@@ -273,7 +378,7 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
                 .map(|b| b.visible.clone())
                 .unwrap_or_default(),
             count,
-            vertical: vertical && !hidden_bars,
+            vertical: false,
         });
         groups.push(GroupPlan {
             id,
@@ -282,6 +387,9 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
             body,
             area,
             content,
+            drag_top: (rex_frame && body.min.y <= column.min.y + 0.5)
+                .then(|| top_margin(body, area, floating_cell))
+                .filter(|r| r.is_positive()),
         });
     }
     let cache = core.frame_mut();
@@ -308,6 +416,7 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     Layout {
         frame,
         sidebar_hidden: hidden,
+        rex_frame,
         strip,
         column,
         groups,
@@ -316,13 +425,15 @@ pub fn plan(core: &mut WorkspaceCore, input: &LayoutInput, ui: &mut UiState) -> 
     }
 }
 
-/// Group `group`'s body: the empty state, or its active tab's panes.
+/// Group `group`'s body: the empty state, or its active tab's panes. `rex`: the Rex layout's
+/// card area (see [`card_rect`]) and the title cell floating over the top-left card.
 fn body_content(
     core: &mut WorkspaceCore,
     input: &LayoutInput,
     group: GroupId,
     group_focused: bool,
     area: Rect,
+    rex: Option<(Rect, Option<Rect>)>,
     ui: &UiState,
 ) -> Body {
     if core.epoch_pending {
@@ -352,6 +463,7 @@ fn body_content(
         let Some(&session) = leaves.get(&pane) else {
             continue;
         };
+        let rect = rex.map_or(rect, |(cards, _)| card_rect(rect, cards));
         let focused = pane == tab.focused && group_focused;
         let fill = if focused {
             theme.pane
@@ -370,10 +482,18 @@ fn body_content(
             Visibility::OnHover => ui.hover_pane == Some(pane),
             Visibility::Hidden => false,
         };
+        // Rex §2: the title cell over this header (sidebar hidden): the header starts after it.
+        let head_room = match rex.and_then(|(_, cell)| cell) {
+            Some(cell) if cell.intersects(head) => Rect::from_min_max(
+                pos2(cell.max.x.max(head.min.x).min(head.max.x), head.min.y),
+                head.max,
+            ),
+            _ => head,
+        };
         let header = show_head.then(|| {
             plan_header(
                 core,
-                head,
+                head_room,
                 session,
                 focused,
                 (tab.zoomed == Some(pane), zoomable),

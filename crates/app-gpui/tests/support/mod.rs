@@ -56,6 +56,19 @@ impl Harness {
         Harness::with_cx(TestAppContext::single)
     }
 
+    /// Like [`Harness::new`] in the Above layout: the tab bars in the title row. The gpui
+    /// default is the sidebar layout (Left, no bars; Rex UI G1), so tests of the bars start
+    /// here: `settings.json` says Above with the Rex layout already adopted.
+    pub fn with_bars() -> Harness {
+        let h = Harness::new();
+        std::fs::write(
+            h.paths.root.join("settings.json"),
+            r#"{"version":1,"tab_bar_position":"above","rex_layout":true}"#,
+        )
+        .expect("write settings.json");
+        h
+    }
+
     /// Like [`Harness::new`] over the real macOS text system (CoreText) with the bundled fonts
     /// registered, for tests that measure text (the test platform's text system is a no-op).
     pub fn with_real_text() -> Harness {

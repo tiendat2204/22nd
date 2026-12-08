@@ -106,6 +106,9 @@ layout.pane_pad_x = 16            # ui-2 .phead / .term horizontal padding
 layout.pane_pad_y = 10            # ui-2 .term vertical padding
 layout.pane_gap = 8               # UI refresh p2: window background between and around panes
 layout.pane_radius = 11           # UI refresh p2: pane corner radius
+layout.card_margin = 7            # Rex UI G14 (gpui Left layout): window edge to the pane cards
+layout.card_gap = 7               # Rex UI G14 (gpui Left layout): between two pane cards' outlines
+layout.card_gutter = 14           # Rex UI §4 (gpui Left layout): left margin while the sidebar is hidden
 layout.pane_pad = 16              # UI refresh p2: terminal grid inset inside a pane body
 layout.info_width = 230           # ui-2 .body grid-template-columns (info column)
 layout.info_min_pane_width = 760  # plan decision: info column only on panes this wide
@@ -131,5 +134,6 @@ cursor.blink_ms = 500             # plan decision
 # egui keeps its own radii (layout.pane_radius and the core constants) and does not read these.
 radius.xs = 4                     # plates, badges, tags, swatch pills
 radius.sm = 6                     # buttons, icon buttons, text fields, menu and list rows, squares
-radius.md = 10                    # pane cards, popovers and menus, Settings cards, launcher, find bar
+radius.md = 10                    # empty pane card, popovers and menus, Settings cards, launcher, find bar
+radius.pane = 12                  # Rex UI G14: pane cards (gpui)
 radius.lg = 14                    # large tiles (App icon) and the outlines around medium cards

@@ -144,9 +144,15 @@ fn on_scale(arg: &str, local: &[String]) -> bool {
         "px(0.)" | "px(0.0)" | "0." | "0.0"
     );
     square
-        || ["RADIUS_XS", "RADIUS_SM", "RADIUS_MD", "RADIUS_LG"]
-            .iter()
-            .any(|t| has_word(arg, t))
+        || [
+            "RADIUS_XS",
+            "RADIUS_SM",
+            "RADIUS_MD",
+            "RADIUS_PANE",
+            "RADIUS_LG",
+        ]
+        .iter()
+        .any(|t| has_word(arg, t))
         || arg.contains("around(")
         || local.iter().any(|c| has_word(arg, c))
 }
