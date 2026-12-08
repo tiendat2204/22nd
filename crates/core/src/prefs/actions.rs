@@ -649,6 +649,8 @@ mod tests {
             "sidebar_tabs",
             // A chord, not a choice: `settings.json` only (F5).
             "quick_terminal_hotkey",
+            // A one-time migration marker (Rex UI G1), not a choice.
+            "rex_layout",
         ];
         // Every field named and off its default (a new field fails to compile here), so a
         // `skip_serializing_if` default cannot hide a key.
@@ -692,6 +694,7 @@ mod tests {
             quick_terminal_hotkey: "ctrl-`".to_owned(),
             links_open_apps: LinksOpenApps::Never,
             autobalance_splits: !d.autobalance_splits,
+            rex_layout: !d.rex_layout,
             unreadable: true,
             extra: serde_json::Map::new(),
         };

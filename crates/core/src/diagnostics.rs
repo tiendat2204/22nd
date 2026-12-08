@@ -122,6 +122,7 @@ pub fn report(f: &Facts) -> String {
         quick_terminal_hotkey,
         links_open_apps,
         autobalance_splits,
+        rex_layout,
         unreadable,
         extra,
     } = f.settings;
@@ -162,6 +163,7 @@ pub fn report(f: &Facts) -> String {
     let _ = writeln!(s, "  sidebar_tabs: {}", on(*sidebar_tabs));
     let _ = writeln!(s, "  resume_agents: {}", on(*resume_agents));
     let _ = writeln!(s, "  autobalance_splits: {}", on(*autobalance_splits));
+    let _ = writeln!(s, "  rex_layout: {}", on(*rex_layout));
     // The parsed chord only: the raw text could be anything.
     let _ = writeln!(
         s,

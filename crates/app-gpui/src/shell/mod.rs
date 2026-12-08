@@ -1261,8 +1261,14 @@ impl Shell {
         ));
         let tip = toggle_tooltip(self.platform, hidden);
         rec.button("sidebar-toggle", toggle, Some(&tip));
-        rec.fill("title-cell", cell, chrome);
-        let mut out: Vec<AnyElement> = vec![place(cell).bg(hsla(chrome)).into_any_element()];
+        // Rex layout (G2): with the sidebar hidden the cell floats over the top-left pane
+        // (no fill, no rules); with it shown the cell is the sidebar's top, with no rule under.
+        let floating = layout.rex_frame && hidden;
+        let mut out: Vec<AnyElement> = Vec::new();
+        if !floating {
+            rec.fill("title-cell", cell, chrome);
+            out.push(place(cell).bg(hsla(chrome)).into_any_element());
+        }
         // The drag areas around the toggle and the eye / ⌘ / + (never under them).
         let tools = layout.title_tools.as_ref().map(|tt| tt.span());
         let after_toggle = tools.map_or(cell.max.x, |t| t.min.x);
@@ -1281,23 +1287,18 @@ impl Shell {
                 out.push(drag_area(place(r)).into_any_element());
             }
         }
-        // Rules right and bottom.
-        out.push(
-            place(Rect::from_min_size(
-                pos2(cell.max.x - 1.0, cell.min.y),
-                vec2(1.0, cell.height()),
-            ))
-            .bg(hsla(theme.rule))
-            .into_any_element(),
-        );
-        out.push(
-            place(Rect::from_min_size(
-                pos2(cell.min.x, cell.max.y - 1.0),
-                vec2(cell.width(), 1.0),
-            ))
-            .bg(hsla(theme.rule))
-            .into_any_element(),
-        );
+        // Rules right and bottom (the Rex layout keeps only the sidebar's right rule).
+        let rules = [
+            (!floating).then(|| {
+                Rect::from_min_size(pos2(cell.max.x - 1.0, cell.min.y), vec2(1.0, cell.height()))
+            }),
+            (!layout.rex_frame).then(|| {
+                Rect::from_min_size(pos2(cell.min.x, cell.max.y - 1.0), vec2(cell.width(), 1.0))
+            }),
+        ];
+        for r in rules.into_iter().flatten() {
+            out.push(place(r).bg(hsla(theme.rule)).into_any_element());
+        }
         // Rex adopt (G8): the eye / ⌘ / + plates at the cell's right edge.
         out.extend(crate::title_tools::render(layout, act, rec));
         let act = act.clone();

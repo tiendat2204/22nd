@@ -441,7 +441,8 @@ fn a_setting_changed_at_the_gate_is_saved_when_the_shell_starts() {
     let mut h = Harness::new();
     let wiring = h.wiring_on(Harness::memory_ws());
     h.open_gate_then(wiring);
-    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
+    // Left is the gpui default now (Rex UI G1): change to Below.
+    h.set_settings(|s| s.tab_bar_position = TabBarPosition::Below);
     let file = h.paths().root.join("settings.json");
     assert!(!file.exists());
     h.click_on(RETRY);
@@ -449,7 +450,7 @@ fn a_setting_changed_at_the_gate_is_saved_when_the_shell_starts() {
     h.wait_core("the core saved it", |_| file.exists());
     assert_eq!(
         Settings::load(&h.paths().root).tab_bar_position,
-        TabBarPosition::Left
+        TabBarPosition::Below
     );
 }
 

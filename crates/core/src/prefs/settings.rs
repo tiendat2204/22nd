@@ -34,6 +34,8 @@ pub const FONT_MAX: f32 = 24.0;
 /// Inactive-pane dimming percentages: 100 is off.
 const DIM_MIN: u8 = 30;
 const DIM_MAX: u8 = 100;
+/// Rex's "Inactive content opacity" default, in percent (Rex UI G14).
+pub const REX_INACTIVE_DIMMING: u8 = 70;
 const QUOTA_MIN: u8 = 50;
 /// The largest level the dropdown offers (`accounts_screen::WARNING_LEVELS`).
 const QUOTA_MAX: u8 = 90;
@@ -284,6 +286,11 @@ pub struct Settings {
     /// written while off, like `copy_on_select`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub autobalance_splits: bool,
+    /// The Rex layout's defaults were adopted once (gpui only, [`Settings::adopt_rex_layout`]):
+    /// from then on a tab bar position, focus outline or dimming the owner picks stays. Not
+    /// written while false, so egui's files round-trip unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rex_layout: bool,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -330,6 +337,7 @@ impl Default for Settings {
             quick_terminal_hotkey: String::new(),
             links_open_apps: LinksOpenApps::Ask,
             autobalance_splits: false,
+            rex_layout: false,
             unreadable: false,
             extra: Map::new(),
         }
@@ -478,6 +486,7 @@ impl Settings {
             links_open_apps: take_as(&mut m, "links_open_apps").unwrap_or(d.links_open_apps),
             autobalance_splits: take_as(&mut m, "autobalance_splits")
                 .unwrap_or(d.autobalance_splits),
+            rex_layout: take_as(&mut m, "rex_layout").unwrap_or(d.rex_layout),
             unreadable: false,
             extra: Map::new(),
         };
@@ -505,6 +514,28 @@ impl Settings {
             let _ = std::fs::remove_file(&tmp);
         }
         written
+    }
+
+    /// The Rex layout's defaults, adopted once (gpui only, Rex UI G1 / G14; egui never calls
+    /// this, so its defaults stay): the tab bar position Above becomes Left (the sidebar
+    /// layout, no tab bars), the Accent focus outline becomes Off and the theme's inactive
+    /// dimming becomes [`REX_INACTIVE_DIMMING`]. Only values still at the old defaults move.
+    /// True when this run adopted them (the caller saves); false once adopted.
+    pub fn adopt_rex_layout(&mut self) -> bool {
+        if self.rex_layout {
+            return false;
+        }
+        self.rex_layout = true;
+        if self.tab_bar_position == TabBarPosition::Above {
+            self.tab_bar_position = TabBarPosition::Left;
+        }
+        if self.active_outline == Outline::Accent {
+            self.active_outline = Outline::Off;
+        }
+        if self.inactive_dimming.is_none() {
+            self.inactive_dimming = Some(REX_INACTIVE_DIMMING);
+        }
+        true
     }
 
     /// The font size back to its default (G5 Reset Font Size); true when it changed.
@@ -1174,6 +1205,58 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("autobalance_splits"), "{text}");
+    }
+
+    /// Rex UI G1 / G14: the gpui app adopts the Rex layout once. A saved `above` (or a
+    /// missing key) becomes `left`, the Accent outline Off and the theme dimming 70 %; a
+    /// later choice of Above stays, and the marker round-trips.
+    #[test]
+    fn adopt_rex_layout_migrates_above_to_left_once() {
+        let dir = tempdir();
+        std::fs::write(
+            Settings::path(dir.path()),
+            r#"{"version":1,"tab_bar_position":"above"}"#,
+        )
+        .unwrap();
+        let mut s = Settings::load(dir.path());
+        assert_eq!(s.tab_bar_position, TabBarPosition::Above);
+        assert!(!s.rex_layout);
+        assert!(s.adopt_rex_layout(), "the first run adopts");
+        assert_eq!(s.tab_bar_position, TabBarPosition::Left);
+        assert_eq!(s.active_outline, Outline::Off);
+        assert_eq!(s.inactive_dimming, Some(REX_INACTIVE_DIMMING));
+        assert!((s.prefs(None).dim_level(dark()) - 0.7).abs() < 1e-6);
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"tab_bar_position\": \"left\""), "{text}");
+        assert!(text.contains("\"rex_layout\": true"), "{text}");
+        // The owner goes back to Above: it stays, run after run.
+        let mut again = Settings::load(dir.path());
+        assert!(again.rex_layout);
+        again.tab_bar_position = TabBarPosition::Above;
+        assert!(!again.adopt_rex_layout(), "only once");
+        assert_eq!(again.tab_bar_position, TabBarPosition::Above);
+        // Values the owner had chosen are kept.
+        let mut chosen = Settings {
+            tab_bar_position: TabBarPosition::Below,
+            active_outline: Outline::White,
+            inactive_dimming: Some(40),
+            ..Settings::default()
+        };
+        assert!(chosen.adopt_rex_layout());
+        assert_eq!(chosen.tab_bar_position, TabBarPosition::Below);
+        assert_eq!(chosen.active_outline, Outline::White);
+        assert_eq!(chosen.inactive_dimming, Some(40));
+        // A fresh install (no file) lands on Left; egui's defaults are unchanged.
+        let mut fresh = Settings::load(tempdir().path());
+        assert!(fresh.adopt_rex_layout());
+        assert_eq!(fresh.tab_bar_position, TabBarPosition::Left);
+        assert_eq!(Settings::default().tab_bar_position, TabBarPosition::Above);
+        // Not written while false (egui files round-trip unchanged).
+        let d = tempdir();
+        Settings::default().save(d.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(d.path())).unwrap();
+        assert!(!text.contains("rex_layout"), "{text}");
     }
 
     #[test]

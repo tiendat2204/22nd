@@ -3,10 +3,10 @@
 //! [`around`] of one (a ring or track around an inner corner, across its gap and border);
 //! `tests/radii.rs` checks it.
 
-pub use twenty2nd_design::tokens::{RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
+pub use twenty2nd_design::tokens::{RADIUS_LG, RADIUS_MD, RADIUS_PANE, RADIUS_SM, RADIUS_XS};
 
 /// The scale, smallest first.
-pub const SCALE: [f32; 4] = [RADIUS_XS, RADIUS_SM, RADIUS_MD, RADIUS_LG];
+pub const SCALE: [f32; 5] = [RADIUS_XS, RADIUS_SM, RADIUS_MD, RADIUS_PANE, RADIUS_LG];
 
 /// The radius of a corner `pad` outside an `inner` corner: concentric with it.
 pub const fn around(inner: f32, pad: f32) -> f32 {
@@ -67,10 +67,10 @@ pub const NESTS: &[(&str, f32, f32, f32, f32)] = &[
     ),
     (
         "pane card → terminal body (same edge)",
-        RADIUS_MD,
+        RADIUS_PANE,
         0.0,
         0.0,
-        RADIUS_MD,
+        RADIUS_PANE,
     ),
 ];
 
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn scale_is_increasing_and_tokens_match() {
-        assert_eq!(SCALE, [4.0, 6.0, 10.0, 14.0]);
+        assert_eq!(SCALE, [4.0, 6.0, 10.0, 12.0, 14.0]);
         assert!(SCALE.windows(2).all(|w| w[0] < w[1]));
     }
 

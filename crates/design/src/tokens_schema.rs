@@ -127,6 +127,9 @@ pub const SCHEMA: &[(&str, Kind)] = &[
     ("layout.pane_pad_y", SIZE),
     ("layout.pane_gap", SIZE),
     ("layout.pane_radius", SIZE),
+    ("layout.card_margin", SIZE),
+    ("layout.card_gap", SIZE),
+    ("layout.card_gutter", SIZE),
     ("layout.pane_pad", SIZE),
     ("layout.info_width", SIZE),
     ("layout.info_min_pane_width", SIZE),
@@ -146,6 +149,7 @@ pub const SCHEMA: &[(&str, Kind)] = &[
     ("radius.xs", SIZE),
     ("radius.sm", SIZE),
     ("radius.md", SIZE),
+    ("radius.pane", SIZE),
     ("radius.lg", SIZE),
 ];
 

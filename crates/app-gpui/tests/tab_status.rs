@@ -88,7 +88,7 @@ fn two_tabs(h: &mut Harness) -> Vec<SessionId> {
 
 #[test]
 fn blocked_tab_shows_message_as_title() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     let before = cells(&mut h);
     let title = before[0].full.clone();
@@ -142,7 +142,7 @@ fn blocked_tab_shows_message_as_title() {
 
 #[test]
 fn message_cleared_when_state_changes() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     let title = cells(&mut h)[0].full.clone();
     report(&mut h, s[0], ProgramState::Blocked, Some("Allow?"), None);
@@ -161,7 +161,7 @@ fn message_cleared_when_state_changes() {
 
 #[test]
 fn sidebar_tooltip_lists_blocked_messages() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     report(
         &mut h,
@@ -191,7 +191,7 @@ fn sidebar_tooltip_lists_blocked_messages() {
 
 #[test]
 fn error_mark_uses_error_colour() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     report(&mut h, s[0], ProgramState::Error, Some("boom"), None);
     let c = cells(&mut h);
@@ -217,7 +217,7 @@ fn error_mark_uses_error_colour() {
 
 #[test]
 fn progress_draws_pie_not_spinner() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     // The pie is on an unwatched tab, so the sidebar's Running count (which has no pie)
     // rightly spins: hidden here so the pie alone is measured.
@@ -254,7 +254,7 @@ fn progress_draws_pie_not_spinner() {
 
 #[test]
 fn focused_tab_requests_no_spinner_frames() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     // The sidebar shows: its row and Running count stand still too (their only Running
     // session is the watched one).
@@ -287,7 +287,7 @@ fn focused_tab_requests_no_spinner_frames() {
 
 #[test]
 fn progress_only_report_redraws() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     h.command(Command::ToggleSidebar);
     report(&mut h, s[0], ProgramState::Working, None, Some(40));
@@ -317,12 +317,14 @@ fn progress_only_report_redraws() {
     assert!(h.shell_renders() > n, "a progress-only report redraws");
 }
 
+/// Rex UI G1: Left / Right have no bars now (the sidebar rows carry the status); the side
+/// bar this tested is ported to the Below bar.
 #[test]
-fn vertical_bar_shows_blocked_message() {
-    let mut h = Harness::new();
+fn below_bar_shows_blocked_message() {
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     h.set_settings(|st| {
-        st.tab_bar_position = twenty2nd_core::prefs::settings::TabBarPosition::Left
+        st.tab_bar_position = twenty2nd_core::prefs::settings::TabBarPosition::Below
     });
     report(
         &mut h,
@@ -332,7 +334,7 @@ fn vertical_bar_shows_blocked_message() {
         None,
     );
     let bar = h.layout().groups[0].bar.clone().expect("a bar");
-    assert!(bar.vertical);
+    assert!(!bar.vertical);
     assert!(bar.tabs[0].blocked);
     assert_eq!(bar.tabs[0].full, "Allow edit?");
     assert_eq!(bar.tabs[0].mark, Some(MarkKind::Waiting));
@@ -342,7 +344,7 @@ fn vertical_bar_shows_blocked_message() {
 /// palette's second run unmutes it.
 #[test]
 fn muted_tab_capsule_is_marked_and_keeps_its_status() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     h.command(Command::MuteTab);
     tick(&mut h);
@@ -362,7 +364,7 @@ fn muted_tab_capsule_is_marked_and_keeps_its_status() {
 /// draws them (the mute mark on the muted tab's row only).
 #[test]
 fn sidebar_tab_rows_share_the_capsules_status() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     let s = two_tabs(&mut h);
     h.command(Command::MuteTab);
     tick(&mut h);

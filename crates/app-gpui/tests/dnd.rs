@@ -126,7 +126,7 @@ fn kills(h: &Harness) -> usize {
 
 #[test]
 fn dragging_a_tab_onto_another_bar_moves_it_there() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -158,7 +158,7 @@ fn dragging_a_tab_onto_another_bar_moves_it_there() {
 
 #[test]
 fn dragging_the_last_tab_out_collapses_its_group() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let from = tab(&mut h, ids[1], 0).center();
@@ -173,7 +173,7 @@ fn dragging_the_last_tab_out_collapses_its_group() {
 #[test]
 fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
     for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-        let mut h = Harness::new();
+        let mut h = Harness::with_bars();
         two_groups(&mut h);
         let ids = group_ids(&mut h);
         let moved = group_sessions(&mut h)[0][1];
@@ -233,7 +233,7 @@ fn dragging_a_tab_onto_a_body_edge_splits_the_group() {
 
 #[test]
 fn drop_on_middle_joins_group() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -255,7 +255,7 @@ fn drop_on_middle_joins_group() {
 
 #[test]
 fn gap_targets_nearer_group() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let moved = group_sessions(&mut h)[0][0];
@@ -296,7 +296,7 @@ fn gap_targets_nearer_group() {
 
 #[test]
 fn escape_cancels_a_drag() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -335,7 +335,7 @@ fn escape_cancels_a_drag() {
 
 #[test]
 fn dropping_a_tab_on_its_own_body_does_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     h.command(Command::FocusPrevGroup);
@@ -352,7 +352,7 @@ fn dropping_a_tab_on_its_own_body_does_nothing() {
 
 #[test]
 fn dropping_a_tab_on_its_own_slot_writes_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     h.command(Command::FocusPrevGroup);
@@ -377,46 +377,34 @@ fn dropping_a_tab_on_its_own_slot_writes_nothing() {
     assert_eq!(modified(), stamp, "the layout file is not rewritten");
 }
 
+/// Rex UI G1: Left was a vertical column of tabs to drag; it is the sidebar layout now, with
+/// no bar (tab drags start from the sidebar rows, task S). The bars' drag is covered in Above
+/// by `drag_reorder_still_works`.
 #[test]
-fn dragging_a_tab_down_the_left_column_reorders_it() {
-    let mut h = Harness::new();
+fn the_left_layout_has_no_bar_to_drag_tabs_from() {
+    let mut h = Harness::with_bars();
     h.open_rig();
     for n in 2..=3 {
         h.command(Command::NewTab);
         wait_sessions(&mut h, n);
     }
     h.set_settings(|s| s.tab_bar_position = TabBarPosition::Left);
-    let before = group_sessions(&mut h)[0].clone();
-    assert_eq!(before.len(), 3);
     let gid = group_ids(&mut h)[0];
-    let seen = bar_of(&mut h, gid).visible;
-    assert_eq!(seen.len(), 3);
-    // The first tab, dropped just above the third one's centre: it lands second.
-    let from = seen[0].1.center();
-    let to = pos2(from.x, seen[2].1.center().y - 2.0);
-    h.drag_hold(from, to);
-    assert_eq!(
-        drop_state(&mut h).target,
-        Some(Drop::Insert {
-            group: gid,
-            slot: 2
-        })
-    );
-    // The insertion mark runs across the column at the third tab's top.
-    let (mark, is_mark) = h.frame().drop.expect("a mark");
-    assert!(is_mark);
-    assert_eq!(mark.min.y, seen[2].1.min.y);
-    assert!(mark.width() > mark.height());
-    h.release_at(to);
-    assert_eq!(
-        group_sessions(&mut h)[0],
-        vec![before[1], before[0], before[2]]
-    );
+    let g = h.layout().groups.into_iter().find(|g| g.id == gid).unwrap();
+    assert!(g.bar.is_none(), "no bar in Left");
+    let rects = h.core(|c| c.frame().tab_rects.get(&gid).cloned().unwrap_or_default());
+    assert!(rects.visible.is_empty(), "no tab to grab");
+    // A press where the column used to be drags no tab.
+    let at = pos2(g.body.min.x + 20.0, g.body.min.y + 60.0);
+    h.drag_hold(at, pos2(at.x, at.y + 80.0));
+    assert_eq!(drop_state(&mut h).target, None);
+    h.release_at(pos2(at.x, at.y + 80.0));
+    assert_eq!(group_sessions(&mut h)[0].len(), 3, "nothing moved");
 }
 
 #[test]
 fn drag_reorder_still_works() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     for n in 2..=3 {
         h.command(Command::NewTab);
@@ -462,7 +450,7 @@ fn drag_reorder_still_works() {
 
 #[test]
 fn release_outside_window_clears_drop_state() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -481,7 +469,7 @@ fn release_outside_window_clears_drop_state() {
 
 #[test]
 fn hover_only_bar_stays_shown_while_a_tab_is_dragged() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     h.open_rig();
     for n in 2..=3 {
         h.command(Command::NewTab);
@@ -520,7 +508,7 @@ fn hover_only_bar_stays_shown_while_a_tab_is_dragged() {
 
 #[test]
 fn window_deactivation_stops_a_drag() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -560,7 +548,7 @@ fn active_session(h: &mut Harness, g: GroupId) -> SessionId {
 #[test]
 fn files_dropped_on_a_body_type_paths_and_move_no_tab() {
     // E4: Finder files are `ExternalPaths`, never a `DraggedTab`.
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -617,7 +605,7 @@ fn files_dropped_on_a_body_type_paths_and_move_no_tab() {
 
 #[test]
 fn a_tab_dropped_on_a_body_moves_it_and_types_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let before = group_sessions(&mut h);
@@ -639,7 +627,7 @@ fn a_tab_dropped_on_a_body_moves_it_and_types_nothing() {
 #[test]
 fn a_drop_closes_the_launcher_as_an_outside_press() {
     // Review I1: a drop has no mouse-down, so the shell closes what an outside press would.
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     h.command(Command::FocusPrevGroup);
@@ -673,7 +661,7 @@ fn a_drop_closes_the_launcher_as_an_outside_press() {
 
 #[test]
 fn a_refused_name_leaves_a_warning_and_types_nothing() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_bars();
     two_groups(&mut h);
     let ids = group_ids(&mut h);
     let right = active_session(&mut h, ids[1]);

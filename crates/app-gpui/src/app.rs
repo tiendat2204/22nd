@@ -219,7 +219,12 @@ pub fn start(boot: Boot, cx: &mut App) {
         Err(e) => eprintln!("22nd-gpui: cannot take the instance lock: {e}"),
     }
     ThemeStore::new(&paths.root).load_all();
-    let settings = Settings::load(&paths.root);
+    let mut settings = Settings::load(&paths.root);
+    // Rex UI G1: the sidebar layout (Left, no tab bars) becomes the default once; a saved
+    // Above moves to Left. Not saved here: until the owner changes a setting, adopting again
+    // next launch gives the same values, and the first save records the marker, so a later
+    // choice of Above stays.
+    settings.adopt_rex_layout();
     let scheme = scheme_override().unwrap_or(settings.scheme);
     let icon = startup_variant(settings.app_icon, scheme);
     cx.set_global(StartupIcon(icon));

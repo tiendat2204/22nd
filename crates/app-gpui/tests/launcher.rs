@@ -105,6 +105,14 @@ fn rig() -> Harness {
     h
 }
 
+/// The rig in the Above layout: the bars' `+` plates the launcher hangs under (the gpui
+/// default, Left, draws no bars; Rex UI G1).
+fn bars_rig() -> Harness {
+    let mut h = Harness::with_bars();
+    h.open_rig();
+    h
+}
+
 fn split_group(h: &mut Harness) {
     h.command(Command::SplitGroupRight);
     h.wait_core("the new group's shell", |c| c.pending_spawns.is_empty());
@@ -149,7 +157,7 @@ fn select(h: &mut Harness, path: &str) {
 
 #[test]
 fn cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it() {
-    let mut h = rig();
+    let mut h = bars_rig();
     assert!(!open(&mut h));
     h.keys("cmd-t");
     assert!(open(&mut h), "⌘T");
@@ -189,7 +197,7 @@ fn cmd_t_cmd_k_and_plus_open_it_and_esc_closes_it() {
 
 #[test]
 fn cmd_t_hangs_under_the_focused_groups_plus() {
-    let mut h = rig();
+    let mut h = bars_rig();
     split_group(&mut h);
     let p = plate(&mut h);
     h.keys("cmd-t");

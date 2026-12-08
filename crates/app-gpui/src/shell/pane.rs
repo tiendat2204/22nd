@@ -1,5 +1,5 @@
-//! A group's body: its active tab's panes, each a rounded card on the window background in
-//! the pane gap, the focused one outlined (Accent / White / Off) and the others dimmed (the
+//! A group's body: its active tab's panes, each a rounded card (`RADIUS_PANE`, Rex UI G14) on
+//! the window background in the pane gap, the focused one outlined (Accent / White / Off) and the others dimmed (the
 //! terminal draws its text at the pane's level, on the card's fill); a pane's header row; the
 //! terminal view in the card's body; "starting…" while its shell starts; the dividers last, so
 //! their strips sit over the terminals. The gap around the panes swallows presses: a click
@@ -26,8 +26,9 @@ use super::header::header_element;
 use super::{place, Act, Intent, PaneFrame, Recorder};
 use crate::color::hsla;
 use crate::fonts::MONO;
-use crate::kit::radius::RADIUS_MD;
+use crate::kit::radius::RADIUS_PANE;
 use crate::terminal::view::TerminalView;
+use crate::title_drag::drag_area;
 
 /// The focus outline's colour for the setting (`None`: Off).
 pub fn outline_color(outline: Outline) -> Option<Rgba> {
@@ -48,7 +49,7 @@ fn outline(rect: Rect, color: Rgba) -> AnyElement {
                 move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _| {
                     window.paint_quad(PaintQuad {
                         bounds,
-                        corner_radii: Corners::all(px(RADIUS_MD)),
+                        corner_radii: Corners::all(px(RADIUS_PANE)),
                         background: gpui::transparent_black().into(),
                         border_widths: Edges::all(px(1.5)),
                         border_color: c,
@@ -72,6 +73,11 @@ pub fn group_body(
 ) -> Vec<AnyElement> {
     let theme = t();
     let mut out = Vec::new();
+    // Rex layout (G2): the margin at the window's top drags the window.
+    if let Some(top) = g.drag_top {
+        rec.drag(top);
+        out.push(drag_area(place(top)).into_any_element());
+    }
     let (panes, dividers) = match &g.content {
         Body::Empty(hint) => {
             out.push(empty_card(g.area, hint, rec));
@@ -79,9 +85,9 @@ pub fn group_body(
         }
         Body::Panes(p, d) => (p, d),
     };
-    // The outer gap swallows presses.
-    for strip in gap_strips(g.body, g.area) {
-        if strip.is_positive() {
+    // The rest of the outer gap swallows presses.
+    for (i, strip) in gap_strips(g.body, g.area).into_iter().enumerate() {
+        if strip.is_positive() && !(i == 0 && g.drag_top.is_some()) {
             out.push(
                 place(strip)
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -100,7 +106,7 @@ pub fn group_body(
             place(p.rect)
                 .id(gpui::SharedString::from(pane_name.clone()))
                 .debug_selector(|| pane_name.clone())
-                .rounded(px(RADIUS_MD))
+                .rounded(px(RADIUS_PANE))
                 .bg(hsla(p.fill))
                 .on_hover(move |hovered, window, cx| {
                     act_hover(Intent::HoverPane(pane, *hovered), window, cx)
@@ -125,7 +131,7 @@ pub fn group_body(
         } else if let Some(view) = views.get(&p.session) {
             out.push(
                 place(p.body)
-                    .rounded_b(px(RADIUS_MD))
+                    .rounded_b(px(RADIUS_PANE))
                     .overflow_hidden()
                     .child(view.clone())
                     .into_any_element(),
