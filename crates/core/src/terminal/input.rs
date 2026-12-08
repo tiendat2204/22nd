@@ -1,8 +1,11 @@
 //! One frame of input events for a focused terminal: key chords, IME commits, clipboard events
 //! and the wheel, translated into PTY bytes with the platform's conventions.
 
-use crate::commands::{view_key_on, Platform, ViewKey};
+use crate::commands::{view_key_on, Chord, Platform, ViewKey};
+use crate::features::Features;
 use crate::input::{ImeEvent, InputEvent, Key, Modifiers, WheelUnit};
+use crate::keybindings::Keymap;
+use std::path::PathBuf;
 use twenty2nd_term::{
     encode_key, encode_paste, encode_text, Key as TermKey, Mods as TermMods, Screen,
 };
@@ -57,13 +60,86 @@ pub fn clipboard_action(
     }
 }
 
-/// A chord the app owns, never typed into the terminal. Mac: anything with Cmd. Windows: the
+/// A chord the app owns, never typed into the terminal. Mac: anything with Cmd (G1's
+/// text-editing chords are typed before this check, by `translate_with`). Windows: the
 /// view keys (find, copy, quit); app commands were already taken by `take_commands`, and every
 /// other Ctrl / Ctrl+Shift chord reaches the shell (Ctrl+Shift+E is ^E, as in Windows Terminal).
 pub fn is_app_chord(p: Platform, key: Key, m: Modifiers) -> bool {
     match p {
         Platform::Mac => m.mac_cmd,
         Platform::Windows => view_key_on(p, key, m).is_some(),
+    }
+}
+
+const CMD: Modifiers = Modifiers {
+    mac_cmd: true,
+    command: true,
+    ..Modifiers::NONE
+};
+
+/// G1: macOS's text-editing chords and the bytes the terminal types for them. The chords are
+/// Rex's Send Key defaults; the bytes are the common macOS terminal convention (iTerm2's and
+/// Ghostty's): an inference, as Rex documents only the chords. ⌘← line start (^A), ⌘→ line
+/// end (^E), ⌘⌫ kill to line start (^U), ⌥← / ⌥→ word back / forward (readline's ESC b /
+/// ESC f). ⌥⌫ is not here: it already types ESC DEL.
+const TEXT_EDIT: [(Key, Modifiers, &[u8]); 5] = [
+    (Key::ArrowLeft, CMD, b"\x01"),
+    (Key::ArrowRight, CMD, b"\x05"),
+    (Key::Backspace, CMD, b"\x15"),
+    (Key::ArrowLeft, Modifiers::ALT, b"\x1bb"),
+    (Key::ArrowRight, Modifiers::ALT, b"\x1bf"),
+];
+
+/// The bytes of the macOS text-editing chord `key` + `m`, if it is one (exactly those
+/// modifiers: ⇧⌘← or ⌥⌘← is not). The cursor-key mode makes no difference.
+pub fn mac_text_edit(key: Key, m: Modifiers) -> Option<&'static [u8]> {
+    let pressed = |m: Modifiers| (m.ctrl, m.alt, m.shift, m.mac_cmd || m.command);
+    TEXT_EDIT
+        .iter()
+        .find(|&&(k, tm, _)| k == key && pressed(tm) == pressed(m))
+        .map(|&(_, _, bytes)| bytes)
+}
+
+/// The text-editing chords a terminal types ([`mac_text_edit`]): with
+/// `Features::text_edit_keys`, those no command holds in the effective keymap (a default chord
+/// or one bound in `keybindings.json`: the command wins). [`EditKeys::NONE`] (the egui app,
+/// Windows tests) types none of them, which is the behaviour before G1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditKeys(Vec<Chord>);
+
+impl EditKeys {
+    pub const NONE: EditKeys = EditKeys(Vec::new());
+
+    /// The chords `keymap` leaves free, when `f` turns the keys on.
+    pub fn effective(f: Features, keymap: &Keymap) -> EditKeys {
+        if !f.text_edit_keys {
+            return EditKeys::NONE;
+        }
+        EditKeys(
+            TEXT_EDIT
+                .iter()
+                .map(|&(k, m, _)| (k, m))
+                .filter(|&chord| keymap.command_on(chord).is_none())
+                .collect(),
+        )
+    }
+
+    /// How many of the chords are typed.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The bytes `key` + `m` types, if it is one of these chords.
+    pub fn bytes(&self, key: Key, m: Modifiers) -> Option<&'static [u8]> {
+        let bytes = mac_text_edit(key, m)?;
+        self.0
+            .iter()
+            .any(|&(k, km)| k == key && mac_text_edit(k, km) == Some(bytes))
+            .then_some(bytes)
     }
 }
 
@@ -97,9 +173,42 @@ pub fn ime_duplicate_texts(events: &[InputEvent]) -> Vec<bool> {
 /// One frame of `events` for the terminal, with `p`'s key conventions. `held`: the modifiers
 /// held as the frame starts, followed through its `ModifiersChanged` events (Windows: Shift
 /// held at a `Copy` means Ctrl+Shift+C). `has_selection`: a non-empty selection exists (on
-/// Windows Ctrl+C then copies instead of sending ^C).
+/// Windows Ctrl+C then copies instead of sending ^C). No text-editing keys: see
+/// [`translate_with`].
 pub fn translate(
     p: Platform,
+    events: &[InputEvent],
+    held: Modifiers,
+    screen: &Screen,
+    has_selection: bool,
+    hovered: bool,
+    cell_h: f32,
+) -> TermInput {
+    translate_with(
+        p,
+        &EditKeys::NONE,
+        events,
+        held,
+        screen,
+        has_selection,
+        hovered,
+        cell_h,
+    )
+}
+
+/// [`translate`], and on the Mac the text-editing chords in `edit` type their bytes (G1)
+/// instead of being dropped as app chords (⌘) or losing their Alt (⌥← / ⌥→).
+///
+/// Only keys that reach the terminal get here: a mode that owns the keys (copy mode, the find
+/// field) takes them before calling this, and in gpui a chord bound to a command runs its
+/// action first, which stops the key; `edit` leaves such chords out as well.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "translate's frame plus the text-editing keys"
+)]
+pub fn translate_with(
+    p: Platform,
+    edit: &EditKeys,
     events: &[InputEvent],
     held: Modifiers,
     screen: &Screen,
@@ -154,6 +263,10 @@ pub fn translate(
                 modifiers,
             } => {
                 meta = false;
+                if let Some(bytes) = edit.bytes(*key, *modifiers).filter(|_| p == Platform::Mac) {
+                    input.bytes.extend_from_slice(bytes);
+                    continue;
+                }
                 if is_app_chord(p, *key, *modifiers) {
                     // App chords are dropped rather than typed. Mac: Cmd+V/C arrive as
                     // Paste/Copy and Cmd+Q quits. Windows: Alt+F4 quits (Ctrl+Shift+C arrives
@@ -197,6 +310,82 @@ pub fn translate(
         }
     }
     input
+}
+
+/// What dropping files or folders on a pane types ([`dropped_paths_text`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DroppedPaths {
+    /// The escaped paths, space-joined, with one trailing space; empty when none was typed.
+    pub text: String,
+    /// Paths left out: a control character in the name, a name that is not UTF-8, or empty.
+    pub skipped: usize,
+}
+
+impl DroppedPaths {
+    /// The status-line warning for the skipped paths, if any.
+    pub fn notice(&self) -> Option<String> {
+        dropped_skip_notice(self.skipped)
+    }
+}
+
+/// The status-line warning for `skipped` refused dropped paths, if any.
+pub fn dropped_skip_notice(skipped: usize) -> Option<String> {
+    skip_notice("dropped", skipped)
+}
+
+/// The warning for `skipped` paths [`dropped_paths_text`] refused, `how` they came
+/// ("dropped", "pasted").
+pub(crate) fn skip_notice(how: &str, skipped: usize) -> Option<String> {
+    match skipped {
+        0 => None,
+        1 => Some(format!(
+            "Skipped 1 {how} file: its name has a control character or is not UTF-8."
+        )),
+        n => Some(format!(
+            "Skipped {n} {how} files: their names have control characters or are not UTF-8."
+        )),
+    }
+}
+
+/// What dropping `paths` (Finder files or folders) on a pane types: each path as one shell word,
+/// space-joined, with one trailing space so the next word can follow (Terminal.app, iTerm2,
+/// Ghostty, Rex's Insert File). It goes out as a paste, so bracketed paste applies.
+///
+/// Escaping is Terminal.app's, iTerm2's and Ghostty's: each ASCII character outside
+/// `A-Z a-z 0-9 @ % + : , . / _ -` gets a backslash (`/a b` types `/a\ b`); non-ASCII stays
+/// bare. A backslash outside quotes means the same in sh, bash, zsh, fish and tcsh (where
+/// `\!` also stops history expansion), so no name can end a quote or start a command. Single
+/// quotes are not used: inside them fish reads `\'` as a quote and `\\` as one backslash, so
+/// a crafted name could close them.
+///
+/// A name with a control character (C0 such as a newline or ESC, DEL, C1) is skipped rather
+/// than typed some other way (`\<LF>` is a line continuation, and the paste filter would drop
+/// the rest, naming a different file); so is a name that is not UTF-8 (a lossy one would
+/// name another file) and an empty one. `skipped` counts them for a notice.
+///
+/// Paths are expected absolute, as `ExternalPaths` gives them: a leading `-` or `~` can then
+/// only follow a `/` (and `~` is escaped anyway). A relative `-x` would be typed bare.
+pub fn dropped_paths_text(paths: &[PathBuf]) -> DroppedPaths {
+    let mut out = DroppedPaths::default();
+    for path in paths {
+        let Some(name) = path.to_str().filter(|n| !n.is_empty()) else {
+            out.skipped += 1;
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            out.skipped += 1;
+            continue;
+        }
+        for c in name.chars() {
+            let safe = !c.is_ascii() || c.is_ascii_alphanumeric() || "@%+:,./_-".contains(c);
+            if !safe {
+                out.text.push('\\');
+            }
+            out.text.push(c);
+        }
+        out.text.push(' ');
+    }
+    out
 }
 
 pub fn mods(m: Modifiers) -> TermMods {
@@ -710,5 +899,352 @@ mod tests {
             .wheel_lines,
             0.0
         );
+    }
+
+    fn dropped_all(paths: &[&str]) -> DroppedPaths {
+        let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+        dropped_paths_text(&paths)
+    }
+
+    fn dropped(paths: &[&str]) -> String {
+        let out = dropped_all(paths);
+        assert_eq!(out.skipped, 0, "{paths:?}");
+        out.text
+    }
+
+    #[test]
+    fn a_safe_path_is_typed_bare_with_a_trailing_space() {
+        // Terminal.app types a plain path as is; Claude Code reads it as an image path.
+        assert_eq!(dropped(&["/Users/me/shot.png"]), "/Users/me/shot.png ");
+        assert_eq!(
+            dropped(&["/tmp/a-b_c.d/x+y@z%1,2:3"]),
+            "/tmp/a-b_c.d/x+y@z%1,2:3 "
+        );
+    }
+
+    #[test]
+    fn spaces_quotes_and_backslashes_are_backslash_escaped() {
+        assert_eq!(
+            dropped(&["/Users/me/Screen Shot 2026.png"]),
+            r"/Users/me/Screen\ Shot\ 2026.png "
+        );
+        assert_eq!(dropped(&["/tmp/it's.png"]), r"/tmp/it\'s.png ");
+        assert_eq!(dropped(&["/tmp/a\"b"]), r#"/tmp/a\"b "#);
+        assert_eq!(dropped(&[r"/tmp/a\b"]), r"/tmp/a\\b ");
+        assert_eq!(dropped(&[r"/tmp/a\\b"]), r"/tmp/a\\\\b ");
+        assert_eq!(dropped(&[r"/tmp/ends\"]), r"/tmp/ends\\ ");
+    }
+
+    #[test]
+    fn the_fish_quote_breakout_is_one_inert_word() {
+        // Single-quoted, fish read `\'` as a quote and ran `open` (review C1). Escaped, every
+        // shell reads one word: backslash, quote, semicolon, space and hash all literal.
+        assert_eq!(
+            dropped(&[r"/tmp/x\';open -a Calculator;#"]),
+            r"/tmp/x\\\'\;open\ -a\ Calculator\;\# "
+        );
+    }
+
+    #[test]
+    fn every_shell_metacharacter_is_escaped() {
+        // `!` too: csh / tcsh expand history even inside single quotes, never after `\`.
+        for c in "$\"\\*;&()`!~#=|<>?[]{}^' \t"
+            .chars()
+            .filter(|c| *c != '\t')
+        {
+            let name = format!("/tmp/a{c}b");
+            assert_eq!(dropped(&[&name]), format!("/tmp/a\\{c}b "), "{name}");
+        }
+    }
+
+    #[test]
+    fn unicode_names_stay_bare_and_whole() {
+        // Vietnamese (precomposed and decomposed, as APFS may hand back) and an emoji; the
+        // space is still escaped.
+        assert_eq!(dropped(&["/tmp/ảnh chụp.png"]), r"/tmp/ảnh\ chụp.png ");
+        assert_eq!(dropped(&["/tmp/a\u{300}nh.png"]), "/tmp/a\u{300}nh.png ");
+        assert_eq!(dropped(&["/tmp/🐱.png"]), "/tmp/🐱.png ");
+    }
+
+    #[test]
+    fn a_leading_dash_or_tilde_only_follows_a_slash() {
+        // Finder's paths are absolute: `-` or `~` never starts the word, and `~` is escaped.
+        assert_eq!(dropped(&["/-rf"]), "/-rf ");
+        assert_eq!(dropped(&["/~a/b"]), r"/\~a/b ");
+        // The documented limit: a relative `-x` would be typed bare (escaping cannot help).
+        assert_eq!(dropped(&["-x"]), "-x ");
+    }
+
+    #[test]
+    fn names_with_control_characters_are_skipped_not_altered() {
+        // A newline (`\<LF>` is a line continuation), a tab, ESC, DEL and a C1 control.
+        for name in [
+            "/tmp/two\nlines.png",
+            "/tmp/a\rb",
+            "/tmp/a\tb",
+            "/tmp/report\u{1}.pdf",
+            "/tmp/a\u{7f}b",
+            "/tmp/a\u{9b}b",
+        ] {
+            let out = dropped_all(&[name, "/tmp/ok.png"]);
+            assert_eq!(out.text, "/tmp/ok.png ", "{name:?}");
+            assert_eq!(out.skipped, 1, "{name:?}");
+        }
+        assert_eq!(
+            dropped_all(&["/tmp/\n", "/tmp/\u{1b}"]).notice().as_deref(),
+            Some("Skipped 2 dropped files: their names have control characters or are not UTF-8.")
+        );
+        assert_eq!(dropped_all(&["/tmp/ok"]).notice(), None);
+    }
+
+    #[test]
+    fn a_name_ending_the_bracketed_paste_is_skipped() {
+        // Review M2: the name never reaches the paste.
+        let out = dropped_all(&["/tmp/a\u{1b}[201~;id\n"]);
+        assert_eq!((out.text.as_str(), out.skipped), ("", 1));
+        assert_eq!(
+            out.notice().as_deref(),
+            Some("Skipped 1 dropped file: its name has a control character or is not UTF-8.")
+        );
+        // And should such text reach a paste, ESC is still filtered: one end bracket, last.
+        let raw = translate(
+            Platform::Mac,
+            &[InputEvent::Paste("/tmp/a\u{1b}[201~;id\n".into())],
+            Modifiers::NONE,
+            &screen(),
+            false,
+            false,
+            16.0,
+        )
+        .bytes;
+        assert!(raw.starts_with(b"\x1b[200~") && raw.ends_with(b"\x1b[201~"));
+        assert_eq!(raw.iter().filter(|b| **b == 0x1b).count(), 2);
+    }
+
+    #[test]
+    fn an_empty_or_non_utf8_name_is_skipped() {
+        assert_eq!(dropped_all(&[""]).skipped, 1);
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.png"))
+        };
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&[0x2f, 0xd800, 0x61]))
+        };
+        let out = dropped_paths_text(&[bad, "/tmp/ok".into()]);
+        assert_eq!((out.text.as_str(), out.skipped), ("/tmp/ok ", 1));
+    }
+
+    #[test]
+    fn several_paths_are_space_joined_with_one_trailing_space() {
+        assert_eq!(
+            dropped(&["/tmp/a.png", "/tmp/b c.png", "/tmp/dir"]),
+            r"/tmp/a.png /tmp/b\ c.png /tmp/dir "
+        );
+        assert_eq!(dropped(&[]), "");
+    }
+
+    #[test]
+    fn dropped_paths_go_out_as_one_bracketed_paste() {
+        let text = dropped(&["/tmp/a b.png"]);
+        let out = translate(
+            Platform::Mac,
+            &[InputEvent::Paste(text)],
+            Modifiers::NONE,
+            &screen(),
+            false,
+            false,
+            16.0,
+        );
+        assert_eq!(out.bytes, b"\x1b[200~/tmp/a\\ b.png \x1b[201~");
+    }
+
+    /// G1: the macOS text-editing keys (Rex's Send Key defaults).
+    mod text_edit {
+        use super::*;
+        use crate::commands::Command;
+        use crate::features::Features;
+        use crate::keybindings::Keymap;
+
+        const CMD: Modifiers = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+
+        /// The five chords and their bytes (common macOS convention; Rex lists only chords).
+        const TABLE: [(Key, Modifiers, &[u8]); 5] = [
+            (Key::ArrowLeft, CMD, b"\x01"),
+            (Key::ArrowRight, CMD, b"\x05"),
+            (Key::Backspace, CMD, b"\x15"),
+            (Key::ArrowLeft, Modifiers::ALT, b"\x1bb"),
+            (Key::ArrowRight, Modifiers::ALT, b"\x1bf"),
+        ];
+
+        fn gpui() -> EditKeys {
+            EditKeys::effective(Features::GPUI, &Keymap::default())
+        }
+
+        fn typed(
+            p: Platform,
+            edit: &EditKeys,
+            k: Key,
+            m: Modifiers,
+            app_cursor: bool,
+        ) -> TermInput {
+            let screen = Screen {
+                app_cursor,
+                ..screen()
+            };
+            translate_with(
+                p,
+                edit,
+                &[key(k, m)],
+                Modifiers::NONE,
+                &screen,
+                false,
+                false,
+                16.0,
+            )
+        }
+
+        #[test]
+        fn the_chords_map_to_their_bytes() {
+            for (k, m, want) in TABLE {
+                assert_eq!(mac_text_edit(k, m), Some(want), "{k:?} {m:?}");
+            }
+            // Other modifiers, other keys: not text-editing keys.
+            let cmd_shift = Modifiers { shift: true, ..CMD };
+            let cmd_alt = Modifiers { alt: true, ..CMD };
+            assert_eq!(mac_text_edit(Key::ArrowLeft, cmd_shift), None);
+            assert_eq!(mac_text_edit(Key::ArrowLeft, cmd_alt), None);
+            assert_eq!(mac_text_edit(Key::ArrowLeft, Modifiers::CTRL), None);
+            assert_eq!(mac_text_edit(Key::ArrowLeft, Modifiers::NONE), None);
+            assert_eq!(mac_text_edit(Key::ArrowUp, CMD), None);
+            assert_eq!(mac_text_edit(Key::Backspace, Modifiers::ALT), None);
+            assert_eq!(mac_text_edit(Key::Backspace, Modifiers::NONE), None);
+        }
+
+        #[test]
+        fn each_chord_types_its_bytes_in_either_cursor_mode() {
+            let edit = gpui();
+            for (k, m, want) in TABLE {
+                for app_cursor in [false, true] {
+                    let out = typed(Platform::Mac, &edit, k, m, app_cursor);
+                    assert_eq!(out.bytes, want, "{k:?} {m:?} app_cursor={app_cursor}");
+                    assert!(!out.quit && !out.copy);
+                }
+            }
+        }
+
+        #[test]
+        fn option_backspace_and_other_keys_are_unchanged() {
+            let edit = gpui();
+            let alt_bs = typed(Platform::Mac, &edit, Key::Backspace, Modifiers::ALT, false);
+            assert_eq!(alt_bs.bytes, b"\x1b\x7f");
+            let alt_bs = typed(Platform::Mac, &edit, Key::Backspace, Modifiers::ALT, true);
+            assert_eq!(alt_bs.bytes, b"\x1b\x7f");
+            assert_eq!(
+                typed(Platform::Mac, &edit, Key::ArrowLeft, Modifiers::NONE, false).bytes,
+                b"\x1b[D"
+            );
+            assert_eq!(
+                typed(Platform::Mac, &edit, Key::ArrowLeft, Modifiers::NONE, true).bytes,
+                b"\x1bOD"
+            );
+            // ⌥↑ keeps today's encoding; ⇧⌘← and ⌘K stay app chords; ⌘Q still quits.
+            assert_eq!(
+                typed(Platform::Mac, &edit, Key::ArrowUp, Modifiers::ALT, false).bytes,
+                b"\x1b[A"
+            );
+            let cmd_shift = Modifiers { shift: true, ..CMD };
+            assert!(
+                typed(Platform::Mac, &edit, Key::ArrowLeft, cmd_shift, false)
+                    .bytes
+                    .is_empty()
+            );
+            assert!(typed(Platform::Mac, &edit, Key::K, CMD, false)
+                .bytes
+                .is_empty());
+            assert!(typed(Platform::Mac, &edit, Key::Q, CMD, false).quit);
+        }
+
+        #[test]
+        fn with_the_flag_off_nothing_changes() {
+            let off = EditKeys::effective(Features::NONE, &Keymap::default());
+            assert_eq!(off, EditKeys::NONE);
+            for edit in [&off, &EditKeys::NONE] {
+                for app_cursor in [false, true] {
+                    for k in [Key::ArrowLeft, Key::ArrowRight, Key::Backspace] {
+                        let out = typed(Platform::Mac, edit, k, CMD, app_cursor);
+                        assert!(out.bytes.is_empty(), "⌘{k:?} is dropped as before");
+                    }
+                }
+                // ⌥← / ⌥→ lose their Alt, as before.
+                let left = typed(Platform::Mac, edit, Key::ArrowLeft, Modifiers::ALT, false);
+                assert_eq!(left.bytes, b"\x1b[D");
+                let right = typed(Platform::Mac, edit, Key::ArrowRight, Modifiers::ALT, false);
+                assert_eq!(right.bytes, b"\x1b[C");
+            }
+            // `translate` is the flag-off path (the egui app).
+            let cmd_left = [key(Key::ArrowLeft, CMD)];
+            assert!(bytes(&cmd_left).is_empty());
+            assert_eq!(bytes(&[key(Key::ArrowLeft, Modifiers::ALT)]), b"\x1b[D");
+        }
+
+        #[test]
+        fn windows_never_uses_them() {
+            let edit = gpui();
+            let alt_left = typed(W, &edit, Key::ArrowLeft, Modifiers::ALT, false);
+            assert_eq!(alt_left.bytes, b"\x1b[D");
+        }
+
+        /// No default command takes a text-editing chord (⌥⌘←/→ are the group keys, a
+        /// different chord), so the gpui set has all five.
+        #[test]
+        fn no_default_command_takes_a_text_edit_chord() {
+            let km = Keymap::default();
+            for (k, m, _) in TABLE {
+                assert_eq!(km.command_on((k, m)), None, "{k:?} {m:?}");
+            }
+            assert_eq!(gpui().len(), TABLE.len());
+        }
+
+        /// A chord bound to a command in keybindings.json stays the command's: the terminal
+        /// leaves it alone (the command's action takes it first in gpui).
+        #[test]
+        fn a_user_bound_chord_wins() {
+            let km = Keymap::from_json(
+                r#"[{ "command": "split_right", "keys": "cmd-left" },
+                    { "command": "focus_next_pane", "keys": "alt-right" },
+                    { "command": "close_pane", "keys": "cmd-backspace" }]"#,
+            );
+            assert!(km.warnings().is_empty(), "{:?}", km.warnings());
+            assert_eq!(
+                km.command_on((Key::ArrowLeft, CMD)),
+                Some(Command::SplitRight)
+            );
+            let edit = EditKeys::effective(Features::GPUI, &km);
+            assert_eq!(edit.len(), 2);
+            // Bound: dropped (⌘) or encoded as before (⌥), never the text-edit bytes.
+            let out = typed(Platform::Mac, &edit, Key::ArrowLeft, CMD, false);
+            assert!(out.bytes.is_empty());
+            let out = typed(Platform::Mac, &edit, Key::Backspace, CMD, false);
+            assert!(out.bytes.is_empty());
+            let out = typed(Platform::Mac, &edit, Key::ArrowRight, Modifiers::ALT, false);
+            assert_eq!(out.bytes, b"\x1b[C");
+            // Free: still typed.
+            let out = typed(Platform::Mac, &edit, Key::ArrowRight, CMD, false);
+            assert_eq!(out.bytes, b"\x05");
+            let out = typed(Platform::Mac, &edit, Key::ArrowLeft, Modifiers::ALT, false);
+            assert_eq!(out.bytes, b"\x1bb");
+            // A default chord moved away frees nothing it did not hold; unbinding a command
+            // that never held one changes nothing.
+            let km = Keymap::from_json(r#"[{ "command": "split_right", "keys": null }]"#);
+            assert_eq!(EditKeys::effective(Features::GPUI, &km), gpui());
+        }
     }
 }

@@ -1,11 +1,15 @@
-//! The Terminal page: font, contrast and cursor (egui's `settings_window/terminal.rs`).
+//! The Terminal page: font, contrast and cursor (egui's `settings_window/terminal.rs`), and the
+//! gpui-only Selection section (Copy on selection) and Links section (G3: Links that open
+//! apps, Rex's Settings > Terminal > Links).
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
 };
-use twenty2nd_core::prefs::settings::CursorStyle;
-use twenty2nd_core::settings_nav::{font_hint, font_size_options};
+use twenty2nd_core::prefs::settings::{CursorStyle, LinksOpenApps};
+use twenty2nd_core::settings_nav::{
+    font_hint, font_size_options, COPY_ON_SELECTION, LINKS_OPEN_APPS,
+};
 use twenty2nd_design::theme::t;
 
 use super::{dropdown, owned, set, PageCx};
@@ -113,6 +117,39 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
             None,
             s.cursor_blink,
             set(&store, |st, v| st.cursor_blink = v),
+        ));
+    });
+    section(p.rows, "Selection");
+    card(p.rows, |rows, c| {
+        c.push(toggle_row(
+            rows,
+            COPY_ON_SELECTION,
+            Some("Selecting text with the mouse copies it"),
+            s.copy_on_select,
+            set(&store, |st, v| st.copy_on_select = v),
+        ));
+    });
+    section(p.rows, "Links");
+    card(p.rows, |rows, c| {
+        c.push(dropdown_row(
+            rows,
+            LINKS_OPEN_APPS,
+            Some("⌘-click on a file:// or mailto: link; web links always open"),
+            || {
+                dropdown(
+                    dropdowns,
+                    &store,
+                    LINKS_OPEN_APPS,
+                    owned(&[
+                        (LinksOpenApps::Ask, "Ask"),
+                        (LinksOpenApps::Always, "Always"),
+                        (LinksOpenApps::Never, "Never"),
+                    ]),
+                    &s.links_open_apps,
+                    |st, v| st.links_open_apps = v,
+                    cx,
+                )
+            },
         ));
     });
 }

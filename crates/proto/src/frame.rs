@@ -11,8 +11,10 @@ pub const MAX_FRAME: u32 = 16 << 20;
 /// Largest frame accepted during a takeover (serialized grids with scrollback).
 pub const MAX_HANDOFF_FRAME: u32 = 512 << 20;
 
-/// Any `FrameError` leaves the stream at an unknown position: callers must close the
-/// connection, never try to read the next frame.
+/// Any `FrameError` from reading leaves the stream at an unknown position (callers must close
+/// the connection) except `Decode`: [`read_frame`] decodes only a payload it read whole, so
+/// after a `Decode` error the next frame can still be read. A reader that may meet variants
+/// appended after it was built reads with [`read_payload`] and skips what it cannot decode.
 #[derive(Debug)]
 pub enum FrameError {
     Io(io::Error),
@@ -82,9 +84,15 @@ pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> Result<(), Fram
     Ok(())
 }
 
-/// Read one frame. EOF before any header byte is `Closed`; EOF inside a frame is
-/// `Io(UnexpectedEof)`; a length over `max_len` is `TooLarge` (nothing is allocated).
+/// Read one frame and decode it. EOF before any header byte is `Closed`; EOF inside a frame is
+/// `Io(UnexpectedEof)`; a length over `max_len` is `TooLarge` (nothing is allocated). A
+/// `Decode` error comes only after the whole payload was read: the stream is still framed.
 pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read, max_len: u32) -> Result<T, FrameError> {
+    decode_payload(&read_payload(r, max_len)?)
+}
+
+/// Read one frame's payload, undecoded (errors as [`read_frame`], never `Decode`).
+pub fn read_payload(r: &mut impl Read, max_len: u32) -> Result<Vec<u8>, FrameError> {
     let mut header = [0u8; 4];
     let mut got = 0;
     while got < header.len() {
@@ -102,5 +110,5 @@ pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read, max_len: u32) -> Resul
     }
     let mut payload = vec![0u8; len as usize];
     r.read_exact(&mut payload)?;
-    decode_payload(&payload)
+    Ok(payload)
 }

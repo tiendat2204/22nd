@@ -10,6 +10,10 @@
 //!   with the pane focused, then `Idle`;
 //! - quiet after running while focused, or quiet with no running seen: `Idle`;
 //! - running again clears the `Done` latch.
+//!
+//! Mark as Unread (gpui, E2): a Done the user has seen (its latch cleared by focus, or a run
+//! that finished while focused) can be latched again; it is then held while the pane stays
+//! focused, until the first unfocused update. egui never marks, so its path is unchanged.
 
 use std::collections::HashMap;
 
@@ -82,6 +86,10 @@ pub struct StatusTracker {
 struct Tracked {
     was_running: bool,
     done: bool,
+    /// The last run's Done was seen (focused): Mark as Unread can latch it again.
+    seen: bool,
+    /// Marked unread: focus does not clear the latch until an unfocused update.
+    hold: bool,
 }
 
 impl StatusTracker {
@@ -92,17 +100,27 @@ impl StatusTracker {
             *t = Tracked::default();
             return PaneStatus::None;
         }
+        if !focused {
+            t.hold = false;
+        }
         // A focused update means the user has seen the pane: acknowledge any Done latch and
         // forget the run, even when attention keeps the status at Waiting. A run that is still
         // going is remembered regardless of focus.
         if focused && status.state != AgentState::Running {
-            t.done = false;
+            if (t.done || t.was_running) && !t.hold && !status.attention {
+                t.seen = true;
+            }
+            if !t.hold {
+                t.done = false;
+            }
             t.was_running = false;
         }
         if status.state == AgentState::Running {
             t.was_running = true;
+            t.seen = false;
             if !status.attention {
                 t.done = false;
+                t.hold = false;
                 return PaneStatus::Running;
             }
         }
@@ -116,13 +134,32 @@ impl StatusTracker {
                 t.done = true;
             }
         }
-        if focused {
+        if focused && !t.hold {
             t.done = false;
         }
         if t.done {
             PaneStatus::Done
         } else {
             PaneStatus::Idle
+        }
+    }
+
+    /// Session `id`'s last Done was seen and can be marked unread.
+    pub fn can_mark_unread(&self, id: SessionId) -> bool {
+        self.sessions.get(&id).is_some_and(|t| t.seen)
+    }
+
+    /// Latch `id`'s seen Done again, held while the pane stays focused (Mark as Unread).
+    /// False when there is no seen Done to mark.
+    pub fn mark_unread(&mut self, id: SessionId) -> bool {
+        match self.sessions.get_mut(&id) {
+            Some(t) if t.seen => {
+                t.seen = false;
+                t.done = true;
+                t.hold = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -302,5 +339,37 @@ mod tests {
             Option::<MarkKind>::from(PaneStatus::Done),
             Some(MarkKind::Done)
         );
+    }
+
+    /// E2 Mark as Unread: a Done seen by focus (or a run that finished while watched) is
+    /// latched again and held while the pane stays focused; the first unfocused update ends
+    /// the hold, and the next focused one sees it.
+    #[test]
+    fn mark_unread_relatches_a_seen_done_until_focus_leaves_and_returns() {
+        let mut t = StatusTracker::default();
+        // Nothing seen yet: nothing to mark.
+        assert!(!t.mark_unread(1));
+        t.update(1, &run(), false);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+        // Latched but not seen: nothing to mark either.
+        assert!(!t.mark_unread(1));
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Idle);
+        assert!(t.can_mark_unread(1));
+        assert!(t.mark_unread(1));
+        assert!(!t.can_mark_unread(1));
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Done);
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Done);
+        assert_eq!(t.update(1, &quiet(), false), PaneStatus::Done);
+        assert_eq!(t.update(1, &quiet(), true), PaneStatus::Idle);
+        // A run that finished while watched is a seen Done too.
+        t.update(2, &run(), true);
+        assert_eq!(t.update(2, &quiet(), true), PaneStatus::Idle);
+        assert!(t.mark_unread(2));
+        assert_eq!(t.update(2, &quiet(), true), PaneStatus::Done);
+        // A new run forgets both the hold and the seen Done.
+        assert_eq!(t.update(2, &run(), true), PaneStatus::Running);
+        assert!(!t.can_mark_unread(2));
+        assert_eq!(t.update(2, &quiet(), false), PaneStatus::Done);
+        assert_eq!(t.update(2, &quiet(), true), PaneStatus::Idle);
     }
 }

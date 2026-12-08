@@ -24,6 +24,7 @@ use twenty2nd_core::notify::fakes::{self, SharedNotifier};
 use twenty2nd_core::notify::NotifyGlue;
 use twenty2nd_core::prefs::actions::{BoolKey, SettingAction};
 use twenty2nd_core::prefs::update_check::NoSource;
+use twenty2nd_core::workspace::commands::SCROLL_ALL;
 use twenty2nd_core::workspace::dialogs_flow::Dialog;
 use twenty2nd_core::workspace::pane_status::PaneStatus;
 use twenty2nd_core::workspace::panes::PaneId;
@@ -488,6 +489,7 @@ fn blocked_away(msg: &str) -> (Harness, Arc<FakeNotifier>, Rc<RefCell<Badges>>, 
             accounts: false,
             updates: Arc::new(NoSource),
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+            ..ShellServices::offline()
         });
         cx.set_global(Desktop {
             badge: sink,
@@ -838,9 +840,67 @@ fn palette_toggle_setting_then_activity_then_back() {
     assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
 }
 
-/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘]) pressed with a terminal holding the keyboard:
-/// each is a command, never PTY bytes. The prompt jumps ask the daemon; the terminal still
-/// types afterwards.
+/// E3: Balance Splits and Split Best Fit, run from the palette (they have no chord) with a
+/// terminal holding the keyboard: no key reaches a PTY; Balance keeps the panes and the focus,
+/// Best Fit adds a pane that takes the focus and the typing.
+#[test]
+fn palette_only_pane_commands_type_nothing() {
+    let mut h = Harness::new();
+    let ids = three_shells(&mut h);
+    let focused = focused_session(&mut h);
+    let mark = h.backend().calls().len();
+    let tab = |h: &mut Harness| {
+        h.core_mut(|c| {
+            let body = c.focused_body();
+            c.active_tab_mut().map(|t| t.rects(body))
+        })
+        .expect("a tab")
+    };
+
+    // ⌘K, "balance splits", Enter: the three columns even out.
+    h.keys("cmd-k");
+    assert!(launcher_open(&mut h));
+    h.type_text("balance splits");
+    assert_eq!(
+        selected_target(&mut h),
+        Target::Command(Command::BalanceSplits)
+    );
+    h.keys("enter");
+    assert!(!launcher_open(&mut h), "a pick closes it");
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
+    assert_eq!(h.frame().panes.len(), 3);
+    assert_eq!(focused_session(&mut h), focused);
+    let widths: Vec<f32> = tab(&mut h).iter().map(|(_, r)| r.width()).collect();
+    for w in &widths {
+        assert!((w - widths[0]).abs() <= 16.0, "{widths:?}");
+    }
+
+    // ⌘K, "split pane best fit", Enter: a fourth pane, focused.
+    h.keys("cmd-k");
+    h.type_text("split pane best fit");
+    assert_eq!(
+        selected_target(&mut h),
+        Target::Command(Command::SplitBestFit)
+    );
+    h.keys("enter");
+    assert!(!launcher_open(&mut h));
+    wait_sessions(&mut h, 4);
+    assert_eq!(writes_since(&h, mark), vec![], "no key reached a PTY");
+    assert_eq!(h.frame().panes.len(), 4);
+    let new = focused_session(&mut h);
+    assert!(!ids.contains(&new), "the new pane has the focus");
+    let mark = h.backend().calls().len();
+    h.type_text("x");
+    wait_written(&mut h, mark, new, b"x");
+    assert_eq!(writes_since(&h, mark), vec![(new, b"x".to_vec())]);
+}
+
+/// Each new chord (⇧⌘T, ⌘., ⌘↑, ⌘↓, ⌥⌘[, ⌥⌘], ⇧⌘X, and G5's ⌘PgUp, ⌘PgDn, ⌘Home, ⌘End,
+/// ⌘0, ⌃⌘F) pressed with a terminal holding the keyboard: each is a command, never PTY
+/// bytes. The prompt jumps ask the daemon; copy mode (F3) takes the keys until Esc; the
+/// scroll chords scroll the focused pane; ⌘0 resets the text size; ⌃⌘F enters and leaves
+/// full screen; the terminal still types afterwards.
 #[test]
 fn no_keys_reach_ptys_from_new_chords() {
     let mut h = Harness::new();
@@ -848,8 +908,36 @@ fn no_keys_reach_ptys_from_new_chords() {
     let pane = focused_session(&mut h);
     let mark = h.backend().calls().len();
     for c in GPUI_ONLY {
-        let chord = chord_for(Platform::Mac, *c).expect("a Mac chord");
+        // The palette-only commands have no chord (`palette_only_pane_commands_type_nothing`
+        // runs E3's two; F4's Reload Keybindings only re-reads `keybindings.json`; E6's Copy
+        // Debug Info has `copy_debug_info_fills_the_clipboard`); no other
+        // gpui-only command may lose its chord.
+        let Some(chord) = chord_for(Platform::Mac, *c) else {
+            assert!(
+                matches!(
+                    c,
+                    Command::BalanceSplits
+                        | Command::SplitBestFit
+                        | Command::ReloadKeybindings
+                        | Command::CopyDebugInfo
+                        | Command::MuteTab
+                        | Command::MarkTabUnread
+                        | Command::ToggleSidebarTabs
+                        | Command::ToggleQuickTerminal
+                        | Command::SelectAllInPane
+                        | Command::RenameTab
+                        | Command::RenamePane
+                ),
+                "{c:?} lost its Mac chord"
+            );
+            continue;
+        };
         let ks = twenty2nd_gpui::keymap::keystroke(chord);
+        if *c == Command::ResetFontSize {
+            h.command(Command::TermFontBigger);
+            assert_eq!(h.core(|c| c.prefs.font_size), 15.0);
+        }
+        let before = h.backend().calls().len();
         h.keys(&ks);
         match c {
             Command::UndoClose => assert_eq!(
@@ -862,6 +950,47 @@ fn no_keys_reach_ptys_from_new_chords() {
                 // Esc leaves the mode (and gives the keyboard back to the pane).
                 h.keys("escape");
                 assert!(!h.core(|c| c.activity_mode()));
+            }
+            Command::CopyMode => {
+                let id = focused_session(&mut h);
+                let copying =
+                    |h: &mut Harness| h.core(|c| c.terminal(id).is_some_and(|t| t.copy.is_some()));
+                assert!(copying(&mut h), "{ks}");
+                // Its keys type nothing; Esc leaves it.
+                h.keys("j k v y");
+                h.keys(&ks);
+                h.keys("escape");
+                assert!(!copying(&mut h), "{ks}");
+            }
+            Command::ScrollPageUp
+            | Command::ScrollPageDown
+            | Command::ScrollToTop
+            | Command::ScrollToBottom => {
+                let id = focused_session(&mut h);
+                let rows = h
+                    .core(|c| c.terminal(id).and_then(|t| t.last_size))
+                    .map(|s| i32::from(s.rows))
+                    .expect("a drawn pane");
+                let want = match c {
+                    Command::ScrollPageUp => rows,
+                    Command::ScrollPageDown => -rows,
+                    Command::ScrollToTop => SCROLL_ALL,
+                    _ => -SCROLL_ALL,
+                };
+                let scrolls: Vec<(SessionId, i32)> = h.backend().calls()[before..]
+                    .iter()
+                    .filter_map(|c| match c {
+                        Call::Scroll(id, n) => Some((*id, *n)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(scrolls, vec![(id, want)], "{ks}");
+            }
+            Command::ResetFontSize => assert_eq!(h.core(|c| c.prefs.font_size), 14.0, "{ks}"),
+            Command::ToggleFullScreen => {
+                assert!(h.with_window(|w, _| w.is_fullscreen()), "{ks}");
+                h.keys(&ks);
+                assert!(!h.with_window(|w, _| w.is_fullscreen()), "{ks} again");
             }
             _ => {}
         }
@@ -885,4 +1014,89 @@ fn no_keys_reach_ptys_from_new_chords() {
     h.type_text("x");
     wait_written(&mut h, mark, now, b"x");
     assert_eq!(writes_since(&h, mark), vec![(now, b"x".to_vec())]);
+}
+
+/// G5: ⌃Tab and ⌃⇧Tab step through the tabs as ⌘⇧] and ⌘⇧[ do, and never type a Tab.
+#[test]
+fn ctrl_tab_steps_tabs_and_types_nothing() {
+    let mut h = Harness::new();
+    h.open_rig();
+    wait_sessions(&mut h, 1);
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 2);
+    h.command(Command::NewTab);
+    wait_sessions(&mut h, 3);
+    let active = |h: &mut Harness| {
+        h.core(|c| {
+            let sel = c.layout.selected.clone().unwrap();
+            let wt = &c.layout.worktrees[&sel];
+            wt.group(wt.focused).map(|g| g.active).unwrap()
+        })
+    };
+    assert_eq!(active(&mut h), 2, "the newest tab");
+    let mark = h.backend().calls().len();
+    h.keys("ctrl-tab");
+    assert_eq!(active(&mut h), 0, "⌃Tab wraps to the first tab");
+    h.keys("ctrl-shift-tab");
+    assert_eq!(active(&mut h), 2, "⌃⇧Tab back to the last");
+    h.keys("ctrl-shift-tab");
+    assert_eq!(active(&mut h), 1);
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "no Tab reached a PTY");
+}
+
+/// G1: ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ type macOS's text-editing bytes (^A ^E ^U ESC b ESC f) into the
+/// focused pane only; ⌥⌫ keeps ESC DEL. These are not commands, so
+/// `no_keys_reach_ptys_from_new_chords` (which presses command chords) does not cover them.
+/// A chord bound to a command in keybindings.json runs the command and types nothing.
+#[test]
+fn text_edit_keys_reach_the_focused_pty() {
+    let mut h = Harness::new();
+    three_shells(&mut h);
+    let pane = focused_session(&mut h);
+    let mark = h.backend().calls().len();
+    h.keys("cmd-left cmd-right cmd-backspace alt-left alt-right alt-backspace");
+    wait_written(&mut h, mark, pane, b"\x01\x05\x15\x1bb\x1bf\x1b\x7f");
+    h.settle();
+    assert!(
+        writes_since(&h, mark).iter().all(|(s, _)| *s == pane),
+        "only the focused pane types"
+    );
+    assert_eq!(h.frame().panes.len(), 3, "no command ran");
+    // Rebound: ⌘← splits instead; ⌘→ still types.
+    std::fs::write(
+        h.paths().root.join("keybindings.json"),
+        r#"[{ "command": "split_right", "keys": "cmd-left" }]"#,
+    )
+    .unwrap();
+    h.command(Command::ReloadKeybindings);
+    h.settle();
+    let mark = h.backend().calls().len();
+    h.keys("cmd-left");
+    wait_sessions(&mut h, 4);
+    h.settle();
+    assert_eq!(writes_since(&h, mark), vec![], "⌘← ran split_right only");
+    let now = focused_session(&mut h);
+    h.keys("cmd-right");
+    wait_written(&mut h, mark, now, b"\x05");
+}
+
+/// E6: Copy Debug Info (palette only) puts the report on the clipboard and says so in an Info
+/// notice; no PTY sees a byte.
+#[test]
+fn copy_debug_info_fills_the_clipboard() {
+    let mut h = Harness::new();
+    h.open_rig();
+    h.set_clipboard("before");
+    let mark = h.backend().calls().len();
+    h.command(Command::CopyDebugInfo);
+    let text = h.clipboard_text().expect("clipboard text");
+    assert!(text.starts_with("22nd debug info"), "{text}");
+    assert!(text.contains("protocol: "), "{text}");
+    assert!(!text.contains("/r/app"), "{text}");
+    h.core(|c| {
+        assert_eq!(c.message.as_deref(), Some("Debug info copied"));
+        assert_eq!(c.info_message.as_deref(), Some("Debug info copied"));
+    });
+    assert_eq!(writes_since(&h, mark), vec![]);
 }

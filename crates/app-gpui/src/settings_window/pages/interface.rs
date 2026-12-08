@@ -6,7 +6,9 @@ use twenty2nd_core::commands::{hint, Command};
 use twenty2nd_core::prefs::settings::{
     InterfaceStyle, Outline, PaneStyle, Scheme, TabBarPosition, TabIcons, UiTextSize, Visibility,
 };
-use twenty2nd_core::settings_nav::{dimming_options, undo_close_options, UNDO_CLOSE};
+use twenty2nd_core::settings_nav::{
+    dimming_options, undo_close_options, AUTOBALANCE_SPLITS, RESUME_AGENTS, UNDO_CLOSE,
+};
 
 use super::{dropdown, owned, set, PageCx};
 use crate::settings_window::rows::{card, dropdown_row, section, segmented_row, toggle_row};
@@ -180,9 +182,12 @@ pub fn show(p: &mut PageCx, cx: &mut Context<SettingsView>) {
 }
 
 /// Rex adopt (G4): the "Undo close" dropdown (`undo_close_secs`; the shell's core saves it
-/// after its debounce, as every row here).
+/// after its debounce, as every row here), F1's "Resume agents" toggle and G8's
+/// "Autobalance splits" toggle (Rex's Interface > Splits & Focus).
 fn rex_rows(p: &mut PageCx, cx: &mut Context<SettingsView>) {
     let secs = p.settings.undo_close_secs;
+    let resume = p.settings.resume_agents;
+    let autobalance = p.settings.autobalance_splits;
     let store = p.store.clone();
     let sub = match hint(p.platform, Command::UndoClose) {
         "" => "How long a closed tab or pane can be reopened".to_owned(),
@@ -201,5 +206,19 @@ fn rex_rows(p: &mut PageCx, cx: &mut Context<SettingsView>) {
                 cx,
             )
         }));
+        c.push(toggle_row(
+            rows,
+            RESUME_AGENTS,
+            Some("After a restart, Claude Code and Codex panes continue their conversation"),
+            resume,
+            set(&store, |st, v| st.resume_agents = v),
+        ));
+        c.push(toggle_row(
+            rows,
+            AUTOBALANCE_SPLITS,
+            Some("Evenly resize a tab's panes when one opens or closes, keeping dividers you drag"),
+            autobalance,
+            set(&store, |st, v| st.autobalance_splits = v),
+        ));
     });
 }

@@ -1280,7 +1280,7 @@ impl WorkspaceView {
         // Idle and no agent show nothing, as on the tab capsule.
         let mark = Option::<twenty2nd_ui::status_mark::MarkKind>::from(status)
             .filter(|_| status.shows_mark());
-        let title = tabs::display_title(info, &self.core.shell);
+        let title = self.core.pane_title(session);
         let title_font = twenty2nd_ui::fonts::strong(HEADER_TITLE_SIZE);
         let status_font = mono(HEADER_STATUS_SIZE);
         let title_w = draw::width(&painter, &title, title_font.clone());
@@ -1410,6 +1410,7 @@ impl WorkspaceView {
             Dialog::Delete { .. } => "worktree + branch".to_owned(),
             Dialog::Close { tab: true, .. } => "tab".to_owned(),
             Dialog::Close { tab: false, .. } => "pane".to_owned(),
+            Dialog::OpenLink { .. } => "link".to_owned(),
         };
         let spec = match &dialog {
             Dialog::AddRepo { .. } => band::BandSpec {
@@ -1438,6 +1439,14 @@ impl WorkspaceView {
                 icon: Icon::CircleStop,
                 kind: "destructive",
                 title: "close",
+                caption: &caption,
+            },
+            // gpui only (G3): egui never opens it.
+            Dialog::OpenLink { .. } => band::BandSpec {
+                tone: band::Tone::Primary,
+                icon: Icon::Link2,
+                kind: "open",
+                title: "open link",
                 caption: &caption,
             },
         };
@@ -1508,6 +1517,8 @@ impl WorkspaceView {
                     delete_ui(ui, *terminals, preview, note, error, status, pending)
                 }
                 Dialog::Close { tab, agents, .. } => close_ui(ui, *tab, *agents),
+                // gpui only (G3): egui never opens it; dismissed if it ever shows.
+                Dialog::OpenLink { .. } => DialogOutcome::Cancel,
             }
         });
         let busy = dialog.busy();
@@ -3802,6 +3813,7 @@ mod tests {
             &account("work"),
             cwd,
             &tag_of(cwd),
+            Vec::new(),
         )
         .unwrap();
         let spec = lock(&backend.specs)[0].clone();
@@ -3826,6 +3838,7 @@ mod tests {
             &account("side"),
             cwd,
             &tag_of(cwd),
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(

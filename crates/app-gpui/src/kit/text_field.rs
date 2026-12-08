@@ -176,6 +176,21 @@ impl TextField {
         self.focus.clone()
     }
 
+    /// Replace the text shown while the field is empty.
+    pub fn set_placeholder(&mut self, s: &str, cx: &mut Context<Self>) {
+        if self.placeholder != s {
+            self.placeholder = SharedString::from(s.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Select the whole text (a prefilled prompt: typing replaces it, → keeps it).
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.end_ime();
+        self.buf.select_all();
+        cx.notify();
+    }
+
     /// The IME composition's range in UTF-8 bytes, if one is open.
     pub fn marked_range(&self) -> Option<Range<usize>> {
         self.buf.marked.clone()
@@ -810,6 +825,9 @@ impl Render for TextField {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            // F7: Edit → Copy / Paste dispatch the terminal's actions; a field takes them too.
+            .on_action(cx.listener(|f, _: &crate::keymap::Copy, w, cx| f.copy(&Copy, w, cx)))
+            .on_action(cx.listener(|f, _: &crate::keymap::Paste, w, cx| f.paste(&Paste, w, cx)))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::submit_shift))
             .on_action(cx.listener(Self::escape))

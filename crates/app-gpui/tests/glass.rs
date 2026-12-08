@@ -91,6 +91,7 @@ fn services(h: &mut Harness, source: Arc<dyn ReleaseSource>) {
             accounts: false,
             updates: source,
             notify: Rc::new(|_| NotifyGlue::inert()),
+            ..ShellServices::offline()
         })
     });
 }
@@ -354,6 +355,7 @@ fn focused_window_is_never_notified() {
             accounts: false,
             updates: Arc::new(NoSource),
             notify: Rc::new(move |_| glue.borrow_mut().take().unwrap_or_else(NotifyGlue::inert)),
+            ..ShellServices::offline()
         })
     });
     h.open_rig();

@@ -31,6 +31,7 @@ pub mod groups;
 pub mod header;
 pub mod pane;
 pub mod pump;
+pub mod quick;
 pub mod tab_bar;
 
 use std::cell::Cell;
@@ -65,6 +66,9 @@ use twenty2nd_core::notify::{NotifyGlue, StatusAction};
 use twenty2nd_core::prefs::app_icon::{effective, IconSync};
 use twenty2nd_core::prefs::update_check::{self, ReleaseSource, UpdateChecker};
 use twenty2nd_core::terminal::colors::TermLook;
+use twenty2nd_core::terminal::copy_mode::cancel_notice;
+use twenty2nd_core::terminal::input::dropped_skip_notice;
+use twenty2nd_core::terminal::links::REFUSED_NOTICE;
 use twenty2nd_core::workspace::commands::lock_settings;
 use twenty2nd_core::workspace::groups::GroupId;
 use twenty2nd_core::workspace::panes::PaneId;
@@ -109,6 +113,8 @@ pub struct ShellServices {
     pub updates: Arc<dyn ReleaseSource>,
     /// Notifications and keep-awake for this data root.
     pub notify: Rc<dyn Fn(&Path) -> NotifyGlue>,
+    /// F5: the Quick Terminal's global hotkey.
+    pub hotkeys: Rc<dyn crate::quick::Hotkeys>,
 }
 
 impl Global for ShellServices {}
@@ -121,6 +127,7 @@ impl ShellServices {
             updates: Arc::new(update_check::CurlSource::default()),
             // G3: UNUserNotificationCenter inside a bundle, `osascript` outside one.
             notify: Rc::new(crate::notify_mac::start_glue),
+            hotkeys: crate::quick::production_hotkeys(),
         }
     }
 
@@ -130,6 +137,7 @@ impl ShellServices {
             accounts: false,
             updates: Arc::new(update_check::NoSource),
             notify: Rc::new(|_| NotifyGlue::inert()),
+            hotkeys: Rc::new(crate::quick::FakeHotkeys::default()),
         }
     }
 }
@@ -299,10 +307,8 @@ pub struct Shell {
     menu_focus: FocusHandle,
     menu_restore: Option<FocusHandle>,
     renders: u64,
-    /// G7: the launcher's view (mounted while `core.launcher` is live), and the chords that
-    /// must not fire again while held (see [`Shell::held_chord`]).
+    /// G7: the launcher's view (mounted while `core.launcher` is live).
     launcher: Entity<LauncherView>,
-    once_chords: Vec<(gpui::Keystroke, Command)>,
     /// The fire-once command whose chord is being dispatched right now (set by the
     /// keystroke interceptor, taken by `held_chord`).
     typed_chord: Rc<Cell<Option<Command>>>,
@@ -328,6 +334,8 @@ pub struct Shell {
     /// The rows' scroll, and the highlight it last scrolled to.
     activity_scroll: gpui::ScrollHandle,
     activity_scrolled: Option<usize>,
+    /// F5: the Quick Terminal's window and hotkey.
+    pub(crate) quick: quick::Quick,
     _subs: Vec<Subscription>,
 }
 
@@ -343,16 +351,22 @@ pub fn fires_once(c: Command) -> bool {
             | Command::NewClaudeTab
             | Command::NewCodexTab
             // Rex adopt: a held ⇧⌘T would reopen pane after pane, a held ⌘. flicker the
-            // sidebar.
+            // sidebar, a held ⇧⌘X flip copy mode on and off.
             | Command::UndoClose
             | Command::ToggleActivity
+            | Command::CopyMode
+            // G5: a held ⌃⌘F would flip full screen in and out.
+            | Command::ToggleFullScreen
     )
 }
 
-/// The keystrokes bound to [`fires_once`] commands, with their command.
-fn once_chords() -> Vec<(gpui::Keystroke, Command)> {
-    crate::keymap::bindings()
-        .iter()
+/// The keystrokes bound now to [`fires_once`] commands, with their command. Read from the live
+/// bindings, so a chord rebound by `keybindings.json` (F4) fires once too.
+fn once_chords(cx: &App) -> Vec<(gpui::Keystroke, Command)> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    keymap
+        .bindings()
         .filter_map(|b| {
             let c = crate::keymap::command_of(b.action()).filter(|c| fires_once(*c))?;
             Some((b.keystrokes().first()?.inner().clone(), c))
@@ -400,6 +414,9 @@ impl Shell {
         // Rex adopt: every behaviour the egui app leaves off is on here.
         core.set_features(Features::GPUI);
         core.set_settings(settings, paths.root.clone());
+        // F4: `keybindings.json` in the home; its chords replace the default ones.
+        core.load_keymap();
+        crate::keymap::apply(Arc::clone(&core.keymap), cx);
         // A change made before the shell started (Settings at the daemon gate) is saved by the
         // core now.
         if store.update(cx, |s, _| s.take_unsaved()) {
@@ -446,6 +463,8 @@ impl Shell {
                     // A pump turn sets its timer for the save.
                     core.waker.wake();
                 });
+                // F5: a changed hotkey is registered again.
+                shell.sync_quick_hotkey();
                 cx.notify();
             }),
             // Account actions from the ⚙ popover run on the panel (an unsubscribed owner
@@ -487,18 +506,32 @@ impl Shell {
         // matched, and an action handler that propagates lets the key event go on to the key
         // listeners, the root's capture listener first. The note is cleared at the end of the
         // effect cycle, so it never outlives its key (a later menu command runs as usual).
-        let chords = once_chords();
         let typed: Rc<Cell<Option<Command>>> = Rc::default();
         let main = window.window_handle();
         {
-            let (chords, typed) = (chords.clone(), Rc::clone(&typed));
+            let typed = Rc::clone(&typed);
             subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
-                let c = chord_command(&chords, &ev.keystroke);
+                let c = chord_command(&once_chords(cx), &ev.keystroke);
                 typed.set(c.filter(|_| window.window_handle() == main));
                 let typed = Rc::clone(&typed);
                 cx.defer(move |_| typed.set(None));
             }));
         }
+        // F5: the Quick Terminal's hotkey presses toggle it (registered below, from the
+        // setting).
+        let (presses, mut pressed) = futures::channel::mpsc::unbounded();
+        if let Err(e) = services.hotkeys.listen(presses) {
+            eprintln!("22nd-gpui: Quick Terminal hotkey: {e}");
+        }
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while pressed.next().await.is_some() {
+                if this.update(cx, |shell, cx| shell.toggle_quick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let desktop = Desktop::current(cx);
         // The first turn starts the workspace (the snapshot, the start gate).
         cx.spawn_in(window, async move |this, cx| {
@@ -513,7 +546,7 @@ impl Shell {
         pump.sounds = crate::sound::Player::for_app(cx);
         // Rex adopt (G2, X1g): the Dock badge's sink, before the first turn shows a count.
         pump.badge.attach(Box::new(Rc::clone(&desktop.badge)));
-        Shell {
+        let mut shell = Shell {
             core,
             views: HashMap::new(),
             pump,
@@ -532,7 +565,6 @@ impl Shell {
             menu_restore: None,
             renders: 0,
             launcher,
-            once_chords: chords,
             typed_chord: typed,
             band: crate::band::BandFields::new(cx),
             changes: None,
@@ -547,8 +579,11 @@ impl Shell {
             list_wants_keys: false,
             activity_scroll: gpui::ScrollHandle::new(),
             activity_scrolled: None,
+            quick: quick::Quick::new(Rc::clone(&services.hotkeys)),
             _subs: subs,
-        }
+        };
+        shell.sync_quick_hotkey();
+        shell
     }
 
     /// The core held for reading (tests).
@@ -631,6 +666,7 @@ impl Shell {
         for view in self.views.values() {
             view.update(cx, |_, cx| cx.notify());
         }
+        self.quick.wake(cx);
     }
 
     /// Drop the views of `removed` sessions (the core dropped their states); true when any
@@ -689,6 +725,62 @@ impl Shell {
             self.core.with_mut(|c| c.pane_clicked(group, pane, None));
             cx.notify();
         }
+    }
+
+    /// E4: files were dropped on a pane. When their paths went in (`typed`, after the pane's
+    /// `Pressed`), close what an outside press would: a drop has no mouse-down, so the
+    /// launcher's, the ⚙ popover's and the menus' `on_mouse_down_out` never ran, and they
+    /// would keep the keys from the pane that now has the focus. Refused names leave a
+    /// warning in the status line.
+    fn files_dropped(
+        &mut self,
+        typed: bool,
+        skipped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if typed {
+            self.launcher.update(cx, |l, cx| l.close(cx));
+            self.popover.update(cx, |p, _| p.close());
+            self.sidebar.close_menu(window, cx);
+            self.set_menu(None, window, cx);
+        }
+        if let Some(text) = dropped_skip_notice(skipped) {
+            self.warn(text, cx);
+        }
+        cx.notify();
+    }
+
+    /// G3: ⌘ pressed or released, wherever the keyboard is (the event follows the focus, so
+    /// the pane under the pointer may not hear it): every pane's link underline follows
+    /// (review M1). A pane the pointer is not over looks nothing up.
+    fn modifiers_changed(
+        &mut self,
+        ev: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = window.mouse_position();
+        let cmd = ev.modifiers.platform;
+        for view in self.views.values() {
+            view.update(cx, |v, cx| v.refresh_link(pos, cmd, cx));
+        }
+    }
+
+    /// G3: ask in the dialog band before opening `url` (a `file://` or `mailto:` link the
+    /// user ⌘-clicked); the band's action opens it (`band_act`).
+    fn ask_open_link(&mut self, url: String, cx: &mut Context<Self>) {
+        self.core.with_mut(|c| c.ask_open_link(url));
+        cx.notify();
+    }
+
+    /// Show `text` as a Warning notice.
+    fn warn(&mut self, text: String, cx: &mut Context<Self>) {
+        self.core.with_mut(|c| {
+            c.info_message = None;
+            c.message = Some(text);
+        });
+        cx.notify();
     }
 
     /// Carry out `intent`.
@@ -875,7 +967,7 @@ impl Shell {
         let Some(command) = self.typed_chord.take() else {
             return;
         };
-        if chord_command(&self.once_chords, &ev.keystroke) != Some(command) {
+        if chord_command(&once_chords(cx), &ev.keystroke) != Some(command) {
             return;
         }
         cx.stop_propagation();
@@ -903,7 +995,12 @@ impl Shell {
     }
 
     /// Make sure every drawn session has its state and view, with the pane's look.
-    fn sync_views(&mut self, layout: &Layout, cx: &mut Context<Self>) -> HashSet<SessionId> {
+    fn sync_views(
+        &mut self,
+        layout: &Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HashSet<SessionId> {
         let mut drawn = HashSet::new();
         let mut make = Vec::new();
         let platform = self.platform;
@@ -930,16 +1027,22 @@ impl Shell {
                     let state = core.terminal_or_insert(p.session, platform);
                     state.set_pane(p.fill, p.level, p.pad);
                     state.set_look(look);
+                    state.copy_on_select = prefs.copy_on_select;
+                    state.links_open_apps = prefs.links_open_apps;
                     drawn.insert(p.session);
                     if !views.contains_key(&p.session) {
                         make.push(p.session);
                     }
                 }
             }
-            // A pane that left the screen hides its find bar (FindBar::hidden's contract).
+            // A pane that left the screen hides its find bar (FindBar::hidden's contract) and
+            // leaves copy mode (F3).
             for gone in last_drawn.difference(&drawn) {
-                if let Some(f) = core.terminal_mut(*gone).and_then(|s| s.find.as_mut()) {
-                    f.hidden();
+                if let Some(st) = core.terminal_mut(*gone) {
+                    if let Some(f) = st.find.as_mut() {
+                        f.hidden();
+                    }
+                    st.copy = None;
                 }
             }
             Arc::clone(&core.scoped)
@@ -948,9 +1051,23 @@ impl Shell {
             let core = self.core.clone();
             let backend = Arc::clone(&backend);
             let view = cx.new(|cx| TerminalView::in_core(core, backend, id, cx));
-            let sub = cx.subscribe(&view, move |shell: &mut Shell, _, ev, cx| match ev {
-                TerminalEvent::Pressed => shell.pane_pressed(id, cx),
-            });
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                move |shell: &mut Shell, _, ev, window, cx| match ev {
+                    TerminalEvent::Pressed => shell.pane_pressed(id, cx),
+                    TerminalEvent::Dropped { typed, skipped } => {
+                        shell.files_dropped(*typed, *skipped, window, cx)
+                    }
+                    // The header's COPY mark.
+                    TerminalEvent::CopyMode => cx.notify(),
+                    TerminalEvent::CopyCancelled(why) => shell.warn(cancel_notice(*why), cx),
+                    TerminalEvent::PasteRefused(why) => shell.warn(why.notice(), cx),
+                    // G3: a `file://` / `mailto:` link: ask in the band, or say it is off.
+                    TerminalEvent::AskOpenLink(url) => shell.ask_open_link(url.clone(), cx),
+                    TerminalEvent::LinkRefused => shell.warn(REFUSED_NOTICE.to_owned(), cx),
+                },
+            );
             self.view_subs.insert(id, sub);
             self.views.insert(id, view);
         }
@@ -1266,7 +1383,7 @@ impl Shell {
         let platform = self.platform;
         self.ui.tab_drag = cx.has_active_drag();
         let ui = &mut self.ui;
-        let (layout, side_model, status_model, activity, (blocked, side_still)) =
+        let (layout, side_model, status_model, activity, (blocked, side_still, tab_status)) =
             self.core.with_mut(|core| {
                 core.refresh_prefs();
                 set_ui_text_size(core.prefs.ui_text_size);
@@ -1286,20 +1403,28 @@ impl Shell {
                 // G1: the sidebar rows' tooltips (blocked messages per worktree).
                 let blocked = crate::tab_status::blocked_messages(core);
                 let still = crate::tab_status::side_still(core);
+                // F2: the tab rows' pie, still marks and blocked messages.
+                let tab_status = crate::tab_status::side_tabs(core, &model.tabs);
                 // G7: the Activity rows (aged on the run clock) and the highlighted one.
                 let activity = core.activity_mode().then(|| {
                     let rows = core.activity_list(core.clock(now));
                     let highlight = core.activity_highlight_in(&rows);
                     (rows, highlight, core.focused_session_now())
                 });
-                (layout, model, status, activity, (blocked, still))
+                (
+                    layout,
+                    model,
+                    status,
+                    activity,
+                    (blocked, still, tab_status),
+                )
             });
         // G8: CHANGES replaces the groups while open (their panes are not drawn).
         let changes_open = self.sync_changes(cx);
         let drawn = if changes_open {
             HashSet::new()
         } else {
-            self.sync_views(&layout, cx)
+            self.sync_views(&layout, window, cx)
         };
         self.drawn = drawn;
         self.sync_focus(&layout, window, cx);
@@ -1411,6 +1536,7 @@ impl Shell {
                     .fill(fill)
                     .blocked(blocked)
                     .still(side_still)
+                    .tab_status(tab_status)
                     .into_any_element()
             };
             children.push(place(side).child(body).into_any_element());
@@ -1483,6 +1609,7 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .capture_key_down(cx.listener(Shell::held_chord))
             .on_mouse_move(cx.listener(Shell::divider_moved))
+            .on_modifiers_changed(cx.listener(Shell::modifiers_changed))
             .on_drag_move::<dnd::DraggedTab>(cx.listener(Shell::drag_moved))
             .on_drop::<dnd::DraggedTab>(cx.listener(Shell::dropped))
             .capture_key_down(cx.listener(Shell::drag_key))
@@ -1499,6 +1626,13 @@ impl Shell {
                 for c in all_commands() {
                     let this = cx.entity().downgrade();
                     d = d.on_boxed_action(&*action_for(c), move |_, window, cx| {
+                        this.update(cx, |s, cx| s.shortcut(c, window, cx)).ok();
+                    });
+                }
+                // F7: the fire-once commands' menu items (no chord: never a held key).
+                for (action, c) in crate::menu::chordless_actions() {
+                    let this = cx.entity().downgrade();
+                    d = d.on_boxed_action(&*action, move |_, window, cx| {
                         this.update(cx, |s, cx| s.shortcut(c, window, cx)).ok();
                     });
                 }
@@ -1625,6 +1759,7 @@ impl Shell {
         let mut focus = None;
         let mut focus_field = None;
         let mut walk = None;
+        let mut link = None;
         self.core.with_mut(|core| {
             let outcome = match intent {
                 BandIntent::Outcome(o) => Some(o),
@@ -1658,7 +1793,12 @@ impl Shell {
             if let Some(o) = outcome {
                 core.apply_dialog_outcome(o);
             }
+            // G3: the Open link band's action confirmed its link.
+            link = core.take_link_to_open();
         });
+        if let Some(url) = link {
+            cx.open_url(&url);
+        }
         if let Some(f) = focus_field.and_then(|f| self.band.field(f)) {
             focus = Some(f.read(cx).focus_handle());
         }

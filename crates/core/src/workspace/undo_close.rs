@@ -53,6 +53,8 @@ pub enum Closed {
         tab_index: usize,
         place: Place,
         label: String,
+        /// Its user label (Rename Pane, G6), which comes back with it.
+        pane_label: Option<String>,
     },
     Tab {
         worktree: PathBuf,
@@ -188,7 +190,10 @@ fn leaf_panes(n: &Node) -> Vec<PaneId> {
 /// Where `pane` sits in `tab`, to put it back after it closes.
 pub fn place_of(tab: &Tab, pane: PaneId) -> Place {
     fn go(n: &Node, pane: PaneId) -> Option<Place> {
-        let Node::Split { dir, ratio, a, b } = n else {
+        let Node::Split {
+            dir, ratio, a, b, ..
+        } = n
+        else {
             return None;
         };
         let leaf = |n: &Node| matches!(n, Node::Leaf { pane: p, .. } if *p == pane);
@@ -246,6 +251,7 @@ fn wrap_sibling(
     *n = Node::Split {
         dir,
         ratio,
+        user_sized: false,
         a: Box::new(a),
         b: Box::new(b),
     };
@@ -307,6 +313,7 @@ pub fn restore(
     };
     if let Closed::Pane {
         session,
+        pane_label,
         place:
             Place::Beside {
                 neighbour,
@@ -335,6 +342,7 @@ pub fn restore(
             let new = Node::Leaf {
                 pane,
                 session: *session,
+                label: pane_label.clone(),
             };
             if wrap_sibling(&mut tab.root, &live, *dir, *ratio, *after, new) {
                 tab.focused = pane;
@@ -351,9 +359,15 @@ pub fn restore(
         wt.groups().first()?.id
     };
     let (tab, pane) = match c {
-        Closed::Pane { session, .. } => {
+        Closed::Pane {
+            session,
+            pane_label,
+            ..
+        } => {
             let pane = alloc();
-            (Tab::new(pane, *session), pane)
+            let mut tab = Tab::new(pane, *session);
+            tab.set_pane_label(pane, pane_label.clone());
+            (tab, pane)
         }
         Closed::Tab { tab, .. } => {
             let mut tab = tab.clone();
@@ -675,6 +689,7 @@ impl WorkspaceCore {
                     tab_index: p.tab_index,
                     place: place_of(&p.tab, *pane),
                     label: label(self, *s),
+                    pane_label: p.tab.pane_label(*pane).map(str::to_owned),
                 })
                 .collect()
         };
@@ -712,8 +727,9 @@ impl WorkspaceCore {
         }
     }
 
-    /// An Undo Close notice: the status line shows it as neutral `Notice::Info`.
-    fn set_info(&mut self, text: String) {
+    /// A neutral notice (Undo Close's, Copy Debug Info's): the status line shows it as
+    /// `Notice::Info`.
+    pub fn set_info(&mut self, text: String) {
         self.info_message = Some(text.clone());
         self.message = Some(text);
     }
@@ -765,6 +781,9 @@ impl WorkspaceCore {
             return;
         }
         let mut wt = self.layout.worktrees.remove(&worktree).unwrap_or_default();
+        // The tabs as they were, so autobalance can keep dragged dividers where they were
+        // before the restore moved them (G8, review R1).
+        let wt_before = self.autobalance_on().then(|| wt.clone());
         // The old pane ids where free, else fresh ones (one per `alloc` call, leaf order).
         let mut used: std::collections::BTreeSet<PaneId> = self
             .layout
@@ -793,6 +812,31 @@ impl WorkspaceCore {
                 first.expect("back is not empty")
             }
         };
+        // A pane back beside its siblings opens in that tab: Autobalance Splits (G8) evens it,
+        // as for a split, each dragged divider kept where it was before the restore (putting
+        // the pane back wraps its sibling subtree, which moves dividers inside it). A whole
+        // tab comes back with its own ratios.
+        if let (Closed::Pane { .. }, Some(wt_before)) = (&closed, &wt_before) {
+            if let Some((gid, ti)) = wt.locate_pane(pane) {
+                let area = self.tab_area(&worktree, gid);
+                if let Some(tab) = wt.group_mut(gid).and_then(|g| g.tabs.get_mut(ti)) {
+                    // The same tab before: the one holding a pane it shares (none when the
+                    // pane came back into a tab of its own).
+                    let old = tab
+                        .leaves()
+                        .into_iter()
+                        .filter(|(p, _)| *p != pane)
+                        .find_map(|(p, _)| {
+                            let (g, i) = wt_before.locate_pane(p)?;
+                            wt_before.group(g)?.tabs.get(i).cloned()
+                        });
+                    match old {
+                        Some(old) => tab.autobalance_from(&old, area),
+                        None => tab.autobalance(area),
+                    };
+                }
+            }
+        }
         self.layout.worktrees.insert(worktree.clone(), wt);
         // Sessions that did not come back leave the restored tab.
         for id in lost {
@@ -802,6 +846,8 @@ impl WorkspaceCore {
         for &id in &back {
             self.attach(id);
         }
+        // Back in a tab: each takes that tab's mute now (E2).
+        self.mute_takes_tab(&back);
         self.sessions_gen += 1;
         self.infos_at = None;
         self.reveal_selected = true;
@@ -925,16 +971,14 @@ mod tests {
     use crate::workspace::groups::{Group, GroupNode};
 
     fn leaf(p: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: p * 10,
-        }
+        Node::leaf(PaneId(p), p * 10)
     }
 
     fn split(dir: Dir, a: Node, b: Node) -> Node {
         Node::Split {
             dir,
             ratio: 0.5,
+            user_sized: false,
             a: Box::new(a),
             b: Box::new(b),
         }
@@ -946,6 +990,7 @@ mod tests {
             root,
             focused,
             zoomed: None,
+            label: None,
         }
     }
 
@@ -958,6 +1003,7 @@ mod tests {
             tab_index,
             place,
             label: "zsh".into(),
+            pane_label: None,
         }
     }
 
@@ -980,10 +1026,7 @@ mod tests {
     }
 
     fn new_leaf(p: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: 99,
-        }
+        Node::leaf(PaneId(p), 99)
     }
 
     #[test]
@@ -1146,10 +1189,7 @@ mod tests {
     }
 
     fn new_leaf_s(p: u64, s: u64) -> Node {
-        Node::Leaf {
-            pane: PaneId(p),
-            session: s,
-        }
+        Node::leaf(PaneId(p), s)
     }
 
     #[test]
@@ -1254,6 +1294,7 @@ mod tests {
                 tab_index,
                 place,
                 label,
+                pane_label: None,
             },
             c => c,
         };

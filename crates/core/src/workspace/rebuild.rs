@@ -7,7 +7,8 @@
 //! saved tree stays, each planned leaf gets a placeholder id and a shell (shim env as
 //! `new_tab`), and the rest close as an ordinary pane close does. Shells start only once
 //! `maybe_start`'s gate is open (snapshot, epoch, account shims settled); until then and
-//! until they resolve, `layout.json` is not written. Agents are not resumed.
+//! until they resolve, `layout.json` is not written. A pane that ran Claude Code or Codex
+//! resumes its conversation in its shell (F1, `resume.rs`), once.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,9 @@ use crate::workspace::core::{WorkspaceCore, SPAWN_SIZE};
 use crate::workspace::groups::WorktreeTabs;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::panes::PaneId;
+use crate::workspace::resume::{resume_for, PaneResume};
 use crate::workspace::snapshot::tag_of;
-use crate::workspace::spawn::Spawned;
+use crate::workspace::spawn::{Spawned, Typed};
 
 /// Most panes rebuilt at once; the rest are dropped (and counted) so a huge saved layout
 /// cannot start hundreds of shells.
@@ -34,6 +36,9 @@ pub struct Respawn {
     pub pane: PaneId,
     pub old: SessionId,
     pub cwd: PathBuf,
+    /// The conversation to resume in it (F1): the pane's saved record, only when its
+    /// directory is this `cwd` and exists (`resume::resume_for`).
+    pub resume: Option<PaneResume>,
 }
 
 /// What to do after a restart (see `rebuild_plan`).
@@ -66,7 +71,8 @@ impl RebuildPlan {
 /// taken. The first tab that does not fit, and everything after it, goes to `dropped`.
 /// Panes of a worktree that fails `is_dir` go to `skipped` (not counted against the cap).
 ///
-/// A pane's cwd is its saved directory when absolute and `is_dir`, else the worktree.
+/// A pane's cwd is its saved directory when absolute and `is_dir`, else the worktree. Its
+/// saved conversation (`pane_resume`) comes along only when recorded in that very directory.
 /// `is_dir` does not prove the directory can be entered: if a spawn with the saved cwd
 /// fails, R6 should retry once with the worktree root.
 pub fn rebuild_plan(
@@ -111,11 +117,13 @@ pub fn rebuild_plan(
                         Some(p) if p.is_absolute() && is_dir(p) => p.clone(),
                         _ => worktree.clone(),
                     };
+                    let resume = resume_for(layout.pane_resume.get(&pane.0), &cwd, is_dir);
                     out.respawn.push(Respawn {
                         worktree: worktree.clone(),
                         pane,
                         old,
                         cwd,
+                        resume,
                     });
                 }
             } else {
@@ -142,8 +150,9 @@ pub fn spawn_with_fallback<T>(
 }
 
 /// The status line after a rebuild: how many terminals came back, how many were closed (over
-/// the cap, or with their worktree gone), and that agents need starting again.
-pub fn rebuild_message(plan: &RebuildPlan, cap: usize) -> String {
+/// the cap, or with their worktree gone), and how many agents are being resumed (`resumed`),
+/// else that agents need starting again.
+pub fn rebuild_message(plan: &RebuildPlan, cap: usize, resumed: usize) -> String {
     let n = plan.respawn.len();
     let mut msg = format!(
         "The daemon restarted: rebuilt {n} terminal{}",
@@ -157,7 +166,14 @@ pub fn rebuild_message(plan: &RebuildPlan, cap: usize) -> String {
     if skipped > 0 {
         msg.push_str(&format!(", closed {skipped} whose worktree is gone"));
     }
-    msg.push_str(" (agents need restarting)");
+    if resumed > 0 {
+        msg.push_str(&format!(
+            " (resuming {resumed} agent{})",
+            if resumed == 1 { "" } else { "s" }
+        ));
+    } else {
+        msg.push_str(" (agents need restarting)");
+    }
     msg
 }
 
@@ -266,6 +282,7 @@ impl WorkspaceCore {
         let saved = self.rebuild.due.take()?;
         let interim = std::mem::replace(&mut self.layout.worktrees, saved.worktrees);
         self.layout.pane_cwd = saved.pane_cwd;
+        self.layout.pane_resume = saved.pane_resume;
         self.layout.next_pane = self.layout.next_pane.max(saved.next_pane);
         Some(interim)
     }
@@ -322,10 +339,10 @@ impl WorkspaceCore {
     /// placeholders) and say what happened.
     fn start_rebuild(&mut self, plan: &RebuildPlan, sessions: &[SessionInfo]) {
         self.rebuild.failed = Arc::new(AtomicUsize::new(0));
-        let keep = self.apply_rebuild(plan);
+        let (keep, resumed) = self.apply_rebuild(plan);
         layout::reconcile_keeping(&mut self.layout, sessions, &keep);
         self.rebuild.pending = keep;
-        self.rebuild.summary = rebuild_message(plan, REBUILD_CAP);
+        self.rebuild.summary = rebuild_message(plan, REBUILD_CAP, resumed);
         self.message = Some(self.rebuild.summary.clone());
         self.mark_changed();
     }
@@ -341,11 +358,17 @@ impl WorkspaceCore {
 
     /// Point each planned pane at a placeholder whose shell is starting, and close the
     /// dropped and skipped panes as a pane close does (their sibling takes the space, an
-    /// emptied tab goes). Returns the placeholders (to keep through a reconcile).
-    fn apply_rebuild(&mut self, plan: &RebuildPlan) -> BTreeSet<SessionId> {
+    /// emptied tab goes). Every saved conversation of those panes is consumed here, whatever
+    /// comes of its resume (one attempt, F1). Returns the placeholders (to keep through a
+    /// reconcile) and how many panes resume an agent.
+    fn apply_rebuild(&mut self, plan: &RebuildPlan) -> (BTreeSet<SessionId>, usize) {
         let mut keep = BTreeSet::new();
+        let mut resumed = 0;
         for r in &plan.respawn {
-            let id = self.spawn_rebuilt(&r.worktree, &r.cwd);
+            self.layout.pane_resume.remove(&r.pane.0);
+            let typed = r.resume.as_ref().and_then(|rec| self.resume_typed(rec));
+            resumed += usize::from(typed.is_some());
+            let id = self.spawn_rebuilt(&r.worktree, &r.cwd, typed);
             keep.insert(id);
             if let Some(tabs) = self.layout.worktrees.get_mut(&r.worktree) {
                 tabs.tabs_mut().any(|t| t.set_session(r.pane, id));
@@ -362,15 +385,18 @@ impl WorkspaceCore {
                 });
             }
             self.layout.pane_cwd.remove(&pane.0);
+            self.layout.pane_resume.remove(&pane.0);
         }
         self.layout.worktrees.retain(|_, w| !w.is_empty());
-        keep
+        (keep, resumed)
     }
 
     /// A shell for a rebuilt pane of `worktree`, started in `cwd` (once more in the worktree
     /// root if that fails or is no longer a directory), with the env `new_tab` gives
-    /// (`feature_env`, `codex_hook_env`). Returns its placeholder id.
-    fn spawn_rebuilt(&mut self, worktree: &Path, cwd: &Path) -> SessionId {
+    /// (`feature_env`, `codex_hook_env`). `resume` (F1) is typed into it once its prompt
+    /// shows, only when the shell started in `cwd` itself (the recorded directory): a shell
+    /// that fell back to the root gets nothing typed. Returns its placeholder id.
+    fn spawn_rebuilt(&mut self, worktree: &Path, cwd: &Path, resume: Option<Typed>) -> SessionId {
         let source = self.accounts.source().clone();
         let mut feature_env = self.feature_env();
         feature_env.extend(self.codex_hook_env());
@@ -378,7 +404,9 @@ impl WorkspaceCore {
         let tag = tag_of(worktree);
         let failed = Arc::clone(&self.rebuild.failed);
         self.spawn_session(tag.clone(), move |backend| {
+            let mut started_in = PathBuf::new();
             let id = spawn_with_fallback(&cwd, &root, |dir| {
+                started_in = dir.to_owned();
                 // portable-pty starts the shell in `$HOME` when the cwd is not a directory
                 // (`CommandBuilder::as_command`): fail instead, so the root is tried.
                 if !dir.is_dir() {
@@ -395,10 +423,19 @@ impl WorkspaceCore {
             .inspect_err(|_| {
                 failed.fetch_add(1, Ordering::Relaxed);
             })?;
-            Ok(Spawned {
-                id,
-                type_when_ready: None,
-                launch: None,
+            Ok(match resume.filter(|_| started_in == cwd) {
+                Some((line, tool, launched)) => Spawned {
+                    id,
+                    type_when_ready: Some(line),
+                    launch: Some((tool, launched)),
+                    resume_cwd: Some(cwd),
+                },
+                None => Spawned {
+                    id,
+                    type_when_ready: None,
+                    launch: None,
+                    resume_cwd: None,
+                },
             })
         })
     }
@@ -631,13 +668,13 @@ mod tests {
     fn message_names_rebuilt_dropped_and_skipped() {
         let l = sample();
         assert_eq!(
-            rebuild_message(&plan(&l, &[], 1), 1),
+            rebuild_message(&plan(&l, &[], 1), 1, 0),
             "The daemon restarted: rebuilt 2 terminals, closed 2 over the limit of 1 \
              (agents need restarting)"
         );
         let p = rebuild_plan(&l, &[], &|p| p != Path::new("/a"), REBUILD_CAP);
         assert_eq!(
-            rebuild_message(&p, REBUILD_CAP),
+            rebuild_message(&p, REBUILD_CAP, 0),
             "The daemon restarted: rebuilt 1 terminal, closed 3 whose worktree is gone \
              (agents need restarting)"
         );

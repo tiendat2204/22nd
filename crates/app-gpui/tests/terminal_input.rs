@@ -17,10 +17,13 @@ use support::Harness;
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::fake_backend::{blank_screen, lock, Call};
+use twenty2nd_core::prefs::settings::LinksOpenApps;
+use twenty2nd_core::terminal::input::dropped_paths_text;
+use twenty2nd_core::terminal::paste::PasteRefusal;
 use twenty2nd_gpui::keymap::Quit;
 use twenty2nd_gpui::terminal::view::{TerminalEvent, TerminalView};
 use twenty2nd_proto::SessionId;
-use twenty2nd_term::{Screen, Size};
+use twenty2nd_term::{Exit, Screen, Size};
 
 fn session(h: &Harness) -> SessionId {
     let id = h.add_session();
@@ -226,6 +229,58 @@ fn paste_uses_bracketed_mode() {
     assert_eq!(written(&h, id), b"\x1b[200~x\x1b[201~");
 }
 
+/// G2: a Finder copy types its escaped paths (E4's escaping), not the pasteboard string.
+#[test]
+fn a_finder_copy_pastes_its_escaped_paths_not_the_names() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.set_clipboard_files(&["/Users/me/a b.png", r"/tmp/x\';open -a Calculator;#"]);
+    h.keys("cmd-v");
+    let typed = br"/Users/me/a\ b.png /tmp/x\\\'\;open\ -a\ Calculator\;\# ";
+    assert_eq!(
+        written(&h, id),
+        [&b"\x1b[200~"[..], typed, b"\x1b[201~"].concat()
+    );
+}
+
+/// G2: an image alone is saved in the paste dir and its escaped path typed; never for a
+/// session that has ended (review M3).
+#[test]
+fn a_pasted_image_types_its_temp_path_unless_the_session_ended() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("22nd-paste");
+    let d = dir.clone();
+    h.update_in(&view, move |v, _| v.set_paste_dir(d));
+
+    h.set_clipboard_png(b"\x89PNG shot");
+    h.keys("cmd-v");
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(
+        name.starts_with("paste-") && name.ends_with(".png"),
+        "{name}"
+    );
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"\x89PNG shot");
+    assert_eq!(
+        written(&h, id),
+        dropped_paths_text(&files).text.into_bytes()
+    );
+
+    // The process ended: nothing typed, nothing saved.
+    lock(&h.backend().infos).get_mut(&id).unwrap().exit = Some(Exit { code: Some(0) });
+    let before = written(&h, id);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), before);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
 #[test]
 fn mac_bracketed_paste_keeps_crlf_as_m4() {
     let mut h = Harness::new();
@@ -305,8 +360,8 @@ impl TwoPanes {
         };
         let (a, b) = (pane(ids.0, cx), pane(ids.1, cx));
         for (this, other) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
-            cx.subscribe(&this, move |_, pressed, e: &TerminalEvent, cx| match e {
-                TerminalEvent::Pressed => {
+            cx.subscribe(&this, move |_, pressed, e: &TerminalEvent, cx| {
+                if *e == TerminalEvent::Pressed {
                     other.update(cx, |v, cx| v.set_focused(false, cx));
                     pressed.update(cx, |v, cx| v.set_focused(true, cx));
                 }
@@ -427,6 +482,144 @@ fn drag_selects_and_copy_takes_text() {
     assert_eq!(written(&h, id), b"q");
 }
 
+/// Copy on selection (Rex's Terminal > Selection): off, a drag copies nothing.
+#[test]
+fn drag_copies_nothing_while_copy_on_select_is_off() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&["hello"], 0));
+    drag_cells(&mut h, &view, (1, 0), (3, 0));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    assert_eq!(h.clipboard_text(), None);
+}
+
+/// On, finishing a drag copies its text as ⌘C does and keeps the selection; a click that only
+/// clears the selection copies nothing.
+#[test]
+fn drag_copies_the_selection_with_copy_on_select() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["hello world", "second"], 0)
+    });
+    drag_cells(&mut h, &view, (6, 0), (2, 1));
+    assert_eq!(h.clipboard_text().as_deref(), Some("world\nsec"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    h.set_clipboard("kept");
+    let (x, y) = cell_center(&mut h, &view, 0, 3);
+    h.click(x, y);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(h.clipboard_text().as_deref(), Some("kept"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a double-click selects the word under the pointer (a path whole), ⌘C copies it, and
+/// with Copy on selection the release copies it; no bytes reach the session.
+#[test]
+fn double_click_selects_a_word() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["cat ~/src/a-b.rs:12 (https://x.io/a?b=1)"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 9, 0);
+    h.multi_click(x, y, 2);
+    h.keys("cmd-c");
+    assert_eq!(h.clipboard_text().as_deref(), Some("~/src/a-b.rs:12"));
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 25, 0);
+    h.multi_click(x, y, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("https://x.io/a?b=1"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    // A single click still clears it and copies nothing.
+    h.set_clipboard("kept");
+    h.multi_click(x, y, 1);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(h.clipboard_text().as_deref(), Some("kept"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a triple-click selects the logical line, soft-wrapped rows joined.
+#[test]
+fn triple_click_selects_the_line() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let long = "x".repeat(80);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["before", &long, "tail end", "after"], 0);
+        s.wrapped[1] = true;
+    });
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 2, 2);
+    h.multi_click(x, y, 3);
+    assert_eq!(h.clipboard_text(), Some(format!("{long}tail end")));
+    // A fourth click (AppKit keeps counting) still selects the line.
+    h.set_clipboard("kept");
+    h.multi_click(x, y, 4);
+    assert_eq!(h.clipboard_text(), Some(format!("{long}tail end")));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a word selection dropped mid-drag (here the program switched to the alternate
+/// screen, which no selection survives) comes back by words from the press cell as the
+/// drag goes on, not as a character selection.
+#[test]
+fn a_word_drag_whose_selection_was_dropped_rebuilds_it_by_words() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let rows = ["alpha beta gamma", "delta epsilon"];
+    edit_screen(&mut h, &view, id, |s| *s = text_screen(&rows, 0));
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let (x, y) = cell_center(&mut h, &view, 7, 0);
+    h.multi_click(x, y, 1);
+    h.press(x, y, 2);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_some()));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&rows, 0);
+        s.alt_screen = true;
+    });
+    let (tx, ty) = cell_center(&mut h, &view, 8, 1);
+    h.move_pressed(tx, ty);
+    h.release(tx, ty, 2);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some(
+            "beta gamma
+delta epsilon"
+        )
+    );
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G4: a drag from a double-click extends by whole words, from a triple-click by lines.
+#[test]
+fn drag_after_a_double_click_extends_by_words() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["alpha beta gamma", "delta epsilon"], 0)
+    });
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    let from = cell_center(&mut h, &view, 7, 0);
+    let to = cell_center(&mut h, &view, 8, 1);
+    h.drag_after_clicks(from, to, 2);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some("beta gamma\ndelta epsilon")
+    );
+    let to = cell_center(&mut h, &view, 1, 0);
+    h.drag_after_clicks(from, to, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("alpha beta"));
+    let to = cell_center(&mut h, &view, 0, 1);
+    h.drag_after_clicks(from, to, 3);
+    assert_eq!(
+        h.clipboard_text().as_deref(),
+        Some("alpha beta gamma\ndelta epsilon")
+    );
+}
+
 #[test]
 fn copy_after_scrolling_takes_the_selected_text() {
     let mut h = Harness::new();
@@ -533,4 +726,346 @@ fn drag_outside_the_pane_selects_to_the_clamped_edge() {
         !h.read_entity(&view, |v| v.dragging()),
         "the release ends the drag"
     );
+}
+
+#[test]
+fn dropped_files_type_their_escaped_paths_as_one_paste() {
+    // E4 (Rex's Insert File): Finder files dropped on the pane.
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| s.bracketed_paste = true);
+    h.drop_files(
+        400.,
+        300.,
+        vec![
+            "/Users/me/shot.png".into(),
+            "/Users/me/ảnh chụp 1.png".into(),
+        ],
+    );
+    assert_eq!(
+        written(&h, id),
+        "\x1b[200~/Users/me/shot.png /Users/me/ảnh\\ chụp\\ 1.png \x1b[201~".as_bytes()
+    );
+}
+
+/// One terminal in the left half of the window; the right half is bare. Records the view's
+/// events.
+struct PaneAndGap {
+    pane: Entity<TerminalView>,
+    events: Rc<std::cell::RefCell<Vec<TerminalEvent>>>,
+}
+
+impl PaneAndGap {
+    fn new(backend: Arc<dyn Backend>, id: SessionId, cx: &mut Context<Self>) -> Self {
+        let pane = cx.new(|cx| TerminalView::new(backend, id, Platform::Mac, cx));
+        let events: Rc<std::cell::RefCell<Vec<TerminalEvent>>> = Rc::default();
+        let log = Rc::clone(&events);
+        cx.subscribe(&pane, move |_, _, e: &TerminalEvent, _| {
+            log.borrow_mut().push(e.clone())
+        })
+        .detach();
+        PaneAndGap { pane, events }
+    }
+}
+
+impl Render for PaneAndGap {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(div().w(px(640.)).h_full().child(self.pane.clone()))
+            .child(div().w(px(640.)).h_full())
+    }
+}
+
+#[test]
+fn a_drop_beside_the_pane_or_of_refused_names_types_nothing() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+
+    // Inside the window, off the pane: nothing typed, nothing told.
+    h.drop_files(960., 400., vec!["/tmp/x.png".into()]);
+    assert_eq!(written(&h, id), b"");
+    assert!(events.borrow().is_empty());
+
+    // A newline or ESC in a name: refused, never altered; the owner hears the count.
+    h.drop_files(
+        320.,
+        400.,
+        vec!["/tmp/two\nlines.png".into(), "/tmp/a\x1b[201~;id".into()],
+    );
+    assert_eq!(written(&h, id), b"");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::Dropped {
+            typed: false,
+            skipped: 2
+        }]
+    );
+
+    // A good name beside a refused one: the good one goes in, after `Pressed`.
+    events.borrow_mut().clear();
+    h.drop_files(320., 400., vec!["/tmp/ok.png".into(), "/tmp/bad\n".into()]);
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            TerminalEvent::Pressed,
+            TerminalEvent::Dropped {
+                typed: true,
+                skipped: 1
+            }
+        ]
+    );
+}
+
+/// G2: a pasted name the drop rules refuse is not typed; the owner hears the count.
+#[test]
+fn a_pasted_refused_name_types_the_rest_and_tells_the_owner() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+
+    h.set_clipboard_files(&["/tmp/ok.png", "/tmp/bad\n"]);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::PasteRefused(PasteRefusal::Skipped(1))]
+    );
+
+    // Only refused names: nothing typed, still told.
+    events.borrow_mut().clear();
+    h.set_clipboard_files(&["/tmp/a\x1b[201~;id"]);
+    h.keys("cmd-v");
+    assert_eq!(written(&h, id), b"/tmp/ok.png ");
+    assert_eq!(
+        *events.borrow(),
+        vec![TerminalEvent::PasteRefused(PasteRefusal::Skipped(1))]
+    );
+}
+
+#[test]
+fn files_dropped_on_an_unfocused_pane_go_there_and_focus_it() {
+    let mut h = Harness::new();
+    let (ia, ib) = (session(&h), session(&h));
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| TwoPanes::new(backend, (ia, ib), cx)));
+    h.set_window_active(true);
+    let (a, b) = h.read_entity(&host, |p| (p.a.clone(), p.b.clone()));
+    let fa = focus_handle(&mut h, &a);
+    h.focus(&fa);
+    h.update_in(&a, |v, cx| v.set_focused(true, cx));
+
+    // The fish quote breakout (review C1) goes in as one escaped word.
+    h.drop_files(960., 400., vec![r"/tmp/x\';open -a Calculator;#".into()]);
+    let typed = br"/tmp/x\\\'\;open\ -a\ Calculator\;\# ";
+    assert_eq!(written(&h, ib), typed);
+    assert_eq!(written(&h, ia), b"");
+    assert!(
+        h.read_entity(&b, |v| v.is_focused()),
+        "the drop pane takes the keys"
+    );
+    assert!(!h.read_entity(&a, |v| v.is_focused()));
+    h.type_text("x");
+    assert_eq!(written(&h, ib), [&typed[..], b"x"].concat());
+}
+
+/// G3: the link under the pointer, as the last frame underlined it.
+fn hovered_url(h: &mut Harness, view: &Entity<TerminalView>) -> Option<String> {
+    h.read_entity(view, |v| v.hovered_link().map(|l| l.url.clone()))
+}
+
+/// G3: the underline (and the pointing hand) shows only while ⌘ is held over a link: pressing
+/// ⌘ with the pointer still shows it, moving off the link or releasing ⌘ hides it.
+#[test]
+fn cmd_hover_marks_a_link_only_while_cmd_is_held() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["see https://x.io/a now"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 8, 0);
+    h.hover(x, y);
+    assert_eq!(hovered_url(&mut h, &view), None, "no ⌘: no underline");
+    // Review M1: typing (the pointer still) must not end the hover.
+    h.type_text("x");
+    h.modifiers_change(Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://x.io/a")
+    );
+    let (x0, y0) = cell_center(&mut h, &view, 1, 0);
+    h.hover_with(x0, y0, Modifiers::command());
+    assert_eq!(hovered_url(&mut h, &view), None, "off the link");
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://x.io/a")
+    );
+    h.modifiers_change(Modifiers::default());
+    assert_eq!(hovered_url(&mut h, &view), None, "⌘ released");
+    // ⌘ with other modifiers still counts (⇧⌘).
+    h.modifiers_change(Modifiers {
+        platform: true,
+        shift: true,
+        ..Modifiers::default()
+    });
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://x.io/a")
+    );
+    assert_eq!(written(&h, id), b"x", "only the typed key");
+}
+
+/// G3: ⌘-click opens a web link, selects nothing and sends nothing; a plain click and a
+/// double-click on a link still select as before (G4) and open nothing.
+#[test]
+fn cmd_click_opens_a_web_link_and_a_plain_click_still_selects() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["(https://x.io/a?b=1). and http://y.io/z"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 10, 0);
+    h.click_with(x, y, Modifiers::command(), 1);
+    assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert!(!h.read_entity(&view, |v| v.dragging()), "no drag began");
+    // The second click of a ⌘ double-click (the last press opened a link) opens nothing more
+    // and selects nothing.
+    let (zx, zy) = cell_center(&mut h, &view, 32, 0);
+    h.click_with(zx, zy, Modifiers::command(), 2);
+    assert_eq!(h.opened_url().as_deref(), Some("https://x.io/a?b=1"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    // Review M4: a plain click, then a ⌘-click AppKit counts as its double-click: it opens.
+    let (px0, py0) = cell_center(&mut h, &view, 24, 0);
+    h.multi_click(px0, py0, 1);
+    h.click_with(zx, zy, Modifiers::command(), 2);
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    // Plain clicks: a double-click selects the word, nothing opens.
+    h.update_in(&view, |v, _| v.set_copy_on_select(true));
+    h.multi_click(x, y, 2);
+    assert_eq!(h.clipboard_text().as_deref(), Some("https://x.io/a?b=1"));
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    // ⌘-click off a link acts as a plain click (clears the selection).
+    h.click_with(px0, py0, Modifiers::command(), 1);
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(h.opened_url().as_deref(), Some("http://y.io/z"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// Review M2: ⌘-click opens the link the last frame underlined when it covers the clicked
+/// cell, even if output moved the text under the pointer since that frame.
+#[test]
+fn cmd_click_opens_the_underlined_link_not_a_newer_screens() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["see https://seen.io/a now", "and https://next.io/b"], 0)
+    });
+    let (x, y) = cell_center(&mut h, &view, 8, 0);
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://seen.io/a")
+    );
+    // Output scrolls one row with no frame in between: row 0 now holds the other link.
+    if let Some(s) = lock(&h.backend().screens).get_mut(&id) {
+        *s = text_screen(&["and https://next.io/b", ""], 0);
+    }
+    h.press_release_here(x, y, Modifiers::command());
+    assert_eq!(h.opened_url().as_deref(), Some("https://seen.io/a"));
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G3: a URL soft-wrapped over two rows is one link: ⌘ on either row marks it, and ⌘-click
+/// opens the whole URL.
+#[test]
+fn cmd_click_on_a_wrapped_link_opens_the_whole_url() {
+    let mut h = Harness::new();
+    let (id, view) = setup(&mut h);
+    let first = format!("{}https://example.com/", "x ".repeat(30));
+    assert_eq!(first.chars().count(), 80, "fills the row");
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&[&first, "very/long/path ok"], 0);
+        s.wrapped[0] = true;
+    });
+    let (x, y) = cell_center(&mut h, &view, 3, 1);
+    h.hover_with(x, y, Modifiers::command());
+    assert_eq!(
+        hovered_url(&mut h, &view).as_deref(),
+        Some("https://example.com/very/long/path")
+    );
+    let (x, y) = cell_center(&mut h, &view, 70, 0);
+    h.click_with(x, y, Modifiers::command(), 1);
+    assert_eq!(
+        h.opened_url().as_deref(),
+        Some("https://example.com/very/long/path")
+    );
+    assert_eq!(written(&h, id), b"");
+}
+
+/// G3: `file://` and `mailto:` links follow Links that open apps: Ask tells the owner (the
+/// shell shows the band), Always opens, Never tells the owner to warn; none selects or types.
+#[test]
+fn cmd_click_on_an_app_link_follows_links_open_apps() {
+    let mut h = Harness::new();
+    let id = session(&h);
+    let backend: Arc<dyn Backend> = h.backend();
+    let host = h.mount(move |_, cx| cx.new(|cx| PaneAndGap::new(backend, id, cx)));
+    h.set_window_active(true);
+    let (view, events) = h.read_entity(&host, |p| (p.pane.clone(), Rc::clone(&p.events)));
+    let f = focus_handle(&mut h, &view);
+    h.focus(&f);
+    h.update_in(&view, |v, cx| v.set_focused(true, cx));
+    edit_screen(&mut h, &view, id, |s| {
+        *s = text_screen(&["open file:///tmp/a.txt or mailto:me@x.io"], 0)
+    });
+    let file = cell_center(&mut h, &view, 8, 0);
+    let mail = cell_center(&mut h, &view, 30, 0);
+    let clicked = |h: &mut Harness, (x, y): (f32, f32)| {
+        events.borrow_mut().clear();
+        h.click_with(x, y, Modifiers::command(), 1);
+        events
+            .borrow()
+            .iter()
+            .filter(|e| **e != TerminalEvent::Pressed)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // Ask (the default): the owner hears the URL; nothing opens yet.
+    assert_eq!(
+        clicked(&mut h, file),
+        [TerminalEvent::AskOpenLink("file:///tmp/a.txt".into())]
+    );
+    assert_eq!(
+        clicked(&mut h, mail),
+        [TerminalEvent::AskOpenLink("mailto:me@x.io".into())]
+    );
+    assert_eq!(h.opened_url(), None);
+
+    h.update_in(&view, |v, _| v.set_links_open_apps(LinksOpenApps::Never));
+    assert_eq!(clicked(&mut h, file), [TerminalEvent::LinkRefused]);
+    assert_eq!(h.opened_url(), None);
+
+    h.update_in(&view, |v, _| v.set_links_open_apps(LinksOpenApps::Always));
+    assert!(clicked(&mut h, mail).is_empty());
+    assert_eq!(h.opened_url().as_deref(), Some("mailto:me@x.io"));
+    assert!(h.read_entity(&view, |v| v.state().selection.is_none()));
+    assert_eq!(written(&h, id), b"");
 }

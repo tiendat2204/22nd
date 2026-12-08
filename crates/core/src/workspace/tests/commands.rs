@@ -825,6 +825,275 @@ mod palette {
         assert!(a.settings_touched, "merge keeps it");
     }
 
+    /// Pick the row whose target is `target` for query `q` (by index, as Enter would).
+    fn pick_row(r: &mut Rig, q: &str, target: &Target) {
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query(q);
+        let rows = r.core.launcher_rows();
+        let idx = rows
+            .iter()
+            .position(|x| &x.entry.target == target)
+            .unwrap_or_else(|| panic!("no row for {target:?} under {q:?}"));
+        assert_eq!(rows[idx].section, Section::Settings);
+        let mut guard = 0;
+        while r.core.launcher.as_ref().unwrap().selected() != idx {
+            r.core.launcher_key(LauncherKey::Down, true);
+            guard += 1;
+            assert!(guard < 400, "never reached the row");
+        }
+        let fx = r.core.launcher_accept();
+        assert!(fx.settings_touched && fx.repaint);
+        assert!(r.core.launcher.is_none());
+    }
+
+    /// G7: "Change Theme…" rows choose a theme for its list, refresh the prefs (the theme
+    /// pair the frontend paints with) and save `settings.json`.
+    #[test]
+    fn picking_a_theme_row_applies_and_persists() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let root = r.core.settings_root.clone().expect("rig root");
+        // A query lists at most `PER_SECTION` rows a section, so each list is typed for.
+        r.run(Command::OpenLauncher);
+        for (q, want) in [
+            ("dark theme", "Theme: 22nd Dark (dark)"),
+            ("light theme", "Theme: 22nd Light (light)"),
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let current: Vec<&str> = section(&rows, Section::Settings)
+                .iter()
+                .filter(|x| x.entry.detail == "current")
+                .map(|x| x.entry.label.as_str())
+                .collect();
+            assert_eq!(current, [want], "{q}");
+        }
+        r.core.launcher = None;
+        pick_row(
+            &mut r,
+            "dark theme moss",
+            &Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: "moss".to_owned(),
+            }),
+        );
+        pick_row(
+            &mut r,
+            "light theme paper",
+            &Target::Setting(SettingAction::Theme {
+                dark: false,
+                id: "paper".to_owned(),
+            }),
+        );
+        {
+            let s = lock_settings(&r.core.settings);
+            assert_eq!(
+                (s.dark_theme.as_str(), s.light_theme.as_str()),
+                ("moss", "paper")
+            );
+        }
+        let tint = lock_settings(&r.core.settings).tint_with_theme;
+        let pair = twenty2nd_design::themes::pair("moss", "paper", tint);
+        assert_eq!(r.core.prefs.themes, pair, "the prefs follow at once");
+        assert!(r.core.settings_changed_at.is_some(), "a save is pending");
+        r.core.save_settings_now();
+        let saved = Settings::load(&root);
+        assert_eq!(
+            (saved.dark_theme.as_str(), saved.light_theme.as_str()),
+            ("moss", "paper")
+        );
+        // The rows now mark the new themes.
+        r.run(Command::OpenLauncher);
+        for (q, label) in [
+            ("dark theme moss", "Theme: Moss (dark)"),
+            ("light theme paper", "Theme: Paper (light)"),
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let row = rows.iter().find(|x| x.entry.label == label).expect(label);
+            assert_eq!(row.entry.detail, "current", "{q}");
+        }
+    }
+
+    /// An imported theme is listed and chosen like a built-in; Copy Debug Info still shows
+    /// only its `imported-<slug>` id (E6 M1), never the file's path.
+    #[test]
+    fn an_imported_theme_row_applies() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let src = crate::test_env::tempdir();
+        let path = src.path().join("Palette G7 Dusk");
+        std::fs::write(&path, "background = #14101a\n").unwrap();
+        let root = r.core.settings_root.clone().expect("rig root");
+        let got = crate::prefs::theme_store::ThemeStore::new(&root)
+            .import(&path)
+            .unwrap();
+        assert_eq!(got.id, "imported-palette-g7-dusk");
+        pick_row(
+            &mut r,
+            "dark theme palette g7 dusk",
+            &Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: got.id.clone(),
+            }),
+        );
+        assert_eq!(lock_settings(&r.core.settings).dark_theme, got.id);
+        r.core.save_settings_now();
+        assert_eq!(Settings::load(&root).dark_theme, got.id);
+        let info = r.core.debug_info();
+        assert!(
+            info.contains("dark_theme: imported-palette-g7-dusk"),
+            "{info}"
+        );
+        assert!(!info.contains(&src.path().display().to_string()), "{info}");
+        twenty2nd_design::themes::unregister_imported(&got.id);
+    }
+
+    /// The theme rows do not take the first place from the queries the gpui tests type, and
+    /// a theme's name selects its row.
+    #[test]
+    fn theme_rows_leave_other_settings_first() {
+        use crate::prefs::settings::Scheme;
+        let mut r = Rig::new();
+        full(&mut r);
+        r.run(Command::OpenLauncher);
+        for (q, want) in [
+            (
+                "colour scheme light",
+                SettingAction::Set(EnumValue::Scheme(Scheme::Light)),
+            ),
+            (
+                "cursor style underline",
+                SettingAction::Set(EnumValue::CursorStyle(CursorStyle::Underline)),
+            ),
+            (
+                "toggle tint with theme",
+                SettingAction::Toggle(BoolKey::TintWithTheme),
+            ),
+            // And a theme's own name picks it first.
+            (
+                "dark theme moss",
+                SettingAction::Theme {
+                    dark: true,
+                    id: "moss".to_owned(),
+                },
+            ),
+            (
+                "light theme paper",
+                SettingAction::Theme {
+                    dark: false,
+                    id: "paper".to_owned(),
+                },
+            ),
+        ] {
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let at = r.core.launcher.as_ref().unwrap().selected();
+            assert_eq!(rows[at].entry.target, Target::Setting(want), "{q}");
+        }
+    }
+
+    /// Review I1: a one-word `dark` / `light` still switches the colour scheme (the quick swap
+    /// before sharing a screen), even with an imported theme whose name starts with the word;
+    /// a theme's name alone picks it, and `theme` lists theme rows.
+    #[test]
+    fn single_words_keep_their_winners() {
+        use crate::prefs::settings::Scheme;
+        let mut r = Rig::new();
+        full(&mut r);
+        let src = crate::test_env::tempdir();
+        let path = src.path().join("Light G7 Owl");
+        std::fs::write(&path, "background = #101010\n").unwrap();
+        let root = r.core.settings_root.clone().expect("rig root");
+        let owl = crate::prefs::theme_store::ThemeStore::new(&root)
+            .import(&path)
+            .unwrap();
+        assert!(owl.dark, "a dark theme named Light…");
+        for (q, scheme) in [("light", Scheme::Light), ("dark", Scheme::Dark)] {
+            r.run(Command::OpenLauncher);
+            r.core.launcher_set_query(q);
+            let rows = r.core.launcher_rows();
+            let at = r.core.launcher.as_ref().unwrap().selected();
+            assert_eq!(
+                rows[at].entry.target,
+                Target::Setting(SettingAction::Set(EnumValue::Scheme(scheme))),
+                "{q}"
+            );
+            r.core.launcher_accept();
+            assert_eq!(
+                lock_settings(&r.core.settings).scheme,
+                scheme,
+                "{q} + Enter"
+            );
+        }
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query("moss");
+        let rows = r.core.launcher_rows();
+        let at = r.core.launcher.as_ref().unwrap().selected();
+        assert_eq!(
+            rows[at].entry.target,
+            Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: "moss".to_owned()
+            })
+        );
+        r.core.launcher_set_query("theme");
+        let rows = r.core.launcher_rows();
+        let settings = section(&rows, Section::Settings);
+        assert!(!settings.is_empty());
+        assert!(settings
+            .iter()
+            .all(|x| matches!(x.entry.target, Target::Setting(SettingAction::Theme { .. }))));
+        let at = r.core.launcher.as_ref().unwrap().selected();
+        assert!(
+            matches!(
+                rows[at].entry.target,
+                Target::Setting(SettingAction::Theme { .. })
+            ),
+            "{:?}",
+            rows[at].entry
+        );
+        twenty2nd_design::themes::unregister_imported(&owl.id);
+    }
+
+    /// Review M3: picking the theme already in use changes nothing, so nothing is saved or
+    /// redrawn.
+    #[test]
+    fn picking_the_current_theme_is_a_no_op() {
+        let mut r = Rig::new();
+        full(&mut r);
+        let fx = r.core.apply_setting(SettingAction::Theme {
+            dark: true,
+            id: "22nd-dark".to_owned(),
+        });
+        assert!(!fx.settings_touched && !fx.repaint);
+        assert!(r.core.settings_changed_at.is_none(), "no save");
+        let fx = r.core.apply_setting(SettingAction::Theme {
+            dark: true,
+            id: "moss".to_owned(),
+        });
+        assert!(fx.settings_touched && fx.repaint);
+        assert!(r.core.settings_changed_at.is_some());
+    }
+
+    /// egui (`Features::NONE`): no theme rows, nor any other setting row.
+    #[test]
+    fn egui_gets_no_theme_rows() {
+        let mut r = Rig::new();
+        assert_eq!(r.core.features, Features::NONE);
+        r.run(Command::OpenLauncher);
+        for q in ["theme", "dark theme", "light theme moss", "22nd"] {
+            r.core.launcher_set_query(q);
+            assert!(
+                r.core
+                    .launcher_rows()
+                    .iter()
+                    .all(|x| !matches!(x.entry.target, Target::Setting(_))),
+                "{q}"
+            );
+        }
+    }
+
     #[test]
     fn picking_the_update_channel_checks_now() {
         let mut r = Rig::new();
@@ -913,5 +1182,473 @@ fn codex_hook_env_needs_feature_and_opt_in() {
             .iter()
             .any(|(k, v)| k == "TWENTY2ND_CODEX_HOOK" && v == "1");
         assert_eq!(set, expect, "{features:?} opted_in={opted_in}");
+    }
+}
+
+/// E6: Copy Debug Info (palette only, `full_palette`) hands the frontend the report to copy:
+/// versions and counts, never a worktree path, the layout's temp dir or the home dir; an open
+/// CHANGES stays open. Off (the egui app) it does nothing (`gpui_commands_do_nothing_...`).
+#[test]
+fn copy_debug_info_copies_a_report_without_paths() {
+    use crate::features::Features;
+    use twenty2nd_proto::{HANDOFF_VERSION, PROTOCOL_VERSION};
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        full_palette: true,
+        ..Features::NONE
+    });
+    let home = r.dir.path().join("home");
+    r.core.home = Some(home.clone());
+    // A theme id under the home dir: shown as `custom`, never as the path.
+    lock_settings(&r.core.settings).dark_theme =
+        home.join("themes").join("x").display().to_string();
+    r.run(Command::ToggleChanges);
+    let gen = r.core.changes_gen;
+    let fx = r.run(Command::CopyDebugInfo);
+    let text = fx.copy_text.expect("the report");
+    assert_eq!(
+        Effects {
+            copy_text: None,
+            ..fx
+        },
+        Effects::default(),
+        "nothing but the text"
+    );
+    for want in [
+        format!("protocol: {PROTOCOL_VERSION}"),
+        format!("handoff: {HANDOFF_VERSION}"),
+        "epoch: 1".to_owned(),
+        "repos: 1, worktrees: 2".to_owned(),
+        "full_palette: true".to_owned(),
+        "dark_theme: custom".to_owned(),
+    ] {
+        assert!(text.contains(&want), "{want:?} missing from:\n{text}");
+    }
+    let dir = r.dir.path().to_string_lossy().into_owned();
+    for bad in ["/r/app", "app-x", "main", dir.as_str()] {
+        assert!(!text.contains(bad), "{bad:?} leaked into:\n{text}");
+    }
+    assert_eq!(r.core.changes_gen, gen, "CHANGES untouched");
+    assert!(r.core.changes.is_some());
+    // It names no session, so it works while the daemon's epoch is unknown (reconnecting).
+    r.core.epoch_pending = true;
+    let text = r
+        .core
+        .run_shortcut(Command::CopyDebugInfo)
+        .copy_text
+        .expect("the report while reconnecting");
+    assert!(text.contains("daemon: reconnecting"), "{text}");
+}
+
+/// F4: `keybindings.json` in the settings root, read with `Features::keybindings` only.
+mod keybindings {
+    use super::*;
+    use crate::commands::{chord_for, hint, Platform};
+    use crate::features::Features;
+    use crate::input::{Key, Modifiers};
+    use crate::launcher::Section;
+    use crate::models::status::Notice;
+
+    const FILE: &str = r#"[{ "command": "split_right", "keys": "cmd-shift-y" },
+                          { "command": "nope", "keys": "cmd-y" }]"#;
+
+    fn write(r: &Rig, text: &str) {
+        std::fs::write(r.dir.path().join(crate::keybindings::FILE), text).unwrap();
+    }
+
+    fn warnings(r: &Rig) -> Vec<Notice> {
+        r.core
+            .status_model(&r.core.sidebar_model())
+            .notices
+            .into_iter()
+            .filter(|n| matches!(n, Notice::Warning(t) if t.starts_with("keybindings.json")))
+            .collect()
+    }
+
+    fn split_right_hint(r: &mut Rig) -> String {
+        r.run(Command::OpenLauncher);
+        r.core.launcher_set_query("split pane right");
+        let rows = r.core.launcher_rows();
+        let row = rows
+            .iter()
+            .find(|x| {
+                x.section == Section::Commands
+                    && x.entry.target == Target::Command(Command::SplitRight)
+            })
+            .expect("listed");
+        let h = row.entry.hint.clone();
+        r.core.launcher = None;
+        h
+    }
+
+    #[test]
+    fn egui_never_reads_the_file() {
+        let mut r = Rig::new();
+        write(&r, FILE);
+        assert!(!r.core.load_keymap());
+        assert_eq!(r.run(Command::ReloadKeybindings), Effects::default());
+        assert_eq!(*r.core.keymap, crate::keybindings::Keymap::default());
+        assert!(warnings(&r).is_empty());
+    }
+
+    #[test]
+    fn load_applies_the_file_and_warns_about_the_rest() {
+        let mut r = Rig::new();
+        r.core.set_features(Features::GPUI);
+        let p = Platform::CURRENT;
+        assert_eq!(split_right_hint(&mut r), hint(p, Command::SplitRight));
+        write(&r, FILE);
+        assert!(r.core.load_keymap());
+        let cmd_shift = Modifiers {
+            mac_cmd: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            r.core.keymap.chord(Command::SplitRight),
+            Some((Key::Y, cmd_shift))
+        );
+        assert_eq!(
+            r.core.keymap.chord(Command::SplitDown),
+            chord_for(Platform::Mac, Command::SplitDown)
+        );
+        assert_eq!(split_right_hint(&mut r), "⇧⌘Y");
+        let w = warnings(&r);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            matches!(&w[0], Notice::Warning(t) if t.contains("unknown command \"nope\"")),
+            "{w:?}"
+        );
+        // The same file again changes nothing.
+        assert!(!r.core.load_keymap());
+    }
+
+    #[test]
+    fn reload_reads_the_file_again() {
+        let mut r = Rig::new();
+        r.core.set_features(Features::GPUI);
+        r.core.load_keymap();
+        write(
+            &r,
+            r#"[{ "command": "split_right", "keys": "cmd-shift-y" }]"#,
+        );
+        let fx = r.run(Command::ReloadKeybindings);
+        assert!(fx.keybindings);
+        assert_eq!(split_right_hint(&mut r), "⇧⌘Y");
+        assert!(warnings(&r).is_empty());
+        // Fixed or removed, the warning and the change go.
+        std::fs::remove_file(r.dir.path().join(crate::keybindings::FILE)).unwrap();
+        assert!(r.run(Command::ReloadKeybindings).keybindings);
+        assert_eq!(*r.core.keymap, crate::keybindings::Keymap::default());
+        // Palette-only, so it works while the epoch is unknown too.
+        r.core.epoch_pending = true;
+        assert!(r.core.run_shortcut(Command::ReloadKeybindings).keybindings);
+    }
+
+    /// G1: every terminal state carries the text-editing keys the effective table leaves
+    /// free; a reload or a feature change updates states made before it. egui: none.
+    #[test]
+    fn terminals_follow_the_text_edit_keys() {
+        use crate::keybindings::Keymap;
+        use crate::terminal::input::EditKeys;
+        let mut r = Rig::new();
+        let egui = r
+            .core
+            .terminal_or_insert(7, Platform::Mac)
+            .edit_keys
+            .clone();
+        assert_eq!(egui, EditKeys::NONE);
+        r.core.set_features(Features::GPUI);
+        let all = EditKeys::effective(Features::GPUI, &Keymap::default());
+        assert_eq!(all.len(), 5);
+        assert_eq!(r.core.terminal(7).unwrap().edit_keys, all);
+        assert_eq!(r.core.terminal_or_insert(8, Platform::Mac).edit_keys, all);
+        write(&r, r#"[{ "command": "split_right", "keys": "cmd-left" }]"#);
+        r.run(Command::ReloadKeybindings);
+        for id in [7, 8] {
+            let keys = &r.core.terminal(id).unwrap().edit_keys;
+            assert_eq!(keys.len(), 4, "session {id}");
+            assert_eq!(*keys, EditKeys::effective(Features::GPUI, &r.core.keymap));
+        }
+        r.core.set_features(Features::NONE);
+        assert_eq!(r.core.terminal(7).unwrap().edit_keys, EditKeys::NONE);
+    }
+}
+
+/// F3: Copy Mode (⇧⌘X) on the focused terminal's state; the view does the rest.
+mod copy_mode {
+    use super::*;
+    use crate::commands::Platform;
+    use crate::features::Features;
+    use crate::terminal::find::FindBar;
+
+    fn gpui() -> Rig {
+        let mut r = Rig::new();
+        r.settle();
+        r.core.set_features(Features::GPUI);
+        r
+    }
+
+    #[test]
+    fn copy_mode_toggles_on_the_focused_terminal() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT).find = Some(FindBar::new());
+        let calls = r.backend.calls();
+        let fx = r.run(Command::CopyMode);
+        assert!(fx.repaint);
+        let st = r.core.terminal(id).unwrap();
+        assert!(st.copy.is_some());
+        assert!(st.find.is_none(), "the find bar closes");
+        let fx = r.run(Command::CopyMode);
+        assert!(fx.repaint);
+        assert!(r.core.terminal(id).unwrap().copy.is_none(), "again: leaves");
+        assert_eq!(r.backend.calls(), calls, "no backend call");
+    }
+
+    #[test]
+    fn copy_mode_needs_a_drawn_terminal() {
+        let mut r = gpui();
+        assert_eq!(r.run(Command::CopyMode), Effects::default());
+        let id = r.core.focused_pane_session().unwrap();
+        assert!(r.core.terminal(id).is_none());
+    }
+
+    #[test]
+    fn copy_mode_reveals_the_panes_behind_changes() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT);
+        r.run(Command::ToggleChanges);
+        assert!(r.core.changes.is_some());
+        r.run(Command::CopyMode);
+        assert!(r.core.changes.is_none());
+        assert!(r.core.terminal(id).unwrap().copy.is_some());
+    }
+
+    #[test]
+    fn copy_mode_waits_for_the_epoch() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT);
+        r.core.epoch_pending = true;
+        assert_eq!(r.core.run_shortcut(Command::CopyMode), Effects::default());
+        assert!(r.core.terminal(id).unwrap().copy.is_none());
+    }
+}
+
+/// G5: keyboard scrollback, Reset Font Size, Full Screen and Select All in Pane.
+mod standard_chords {
+    use super::*;
+    use crate::commands::Platform;
+    use crate::features::Features;
+    use crate::terminal::copy_mode::CopyMode;
+    use crate::workspace::commands::SCROLL_ALL;
+    use twenty2nd_term::Size;
+
+    fn gpui() -> Rig {
+        let mut r = Rig::new();
+        r.settle();
+        r.core.set_features(Features::GPUI);
+        r
+    }
+
+    /// The focused session, drawn on a grid of `rows` rows.
+    fn drawn(r: &mut Rig, rows: u16) -> u64 {
+        let id = r.core.focused_pane_session().unwrap();
+        r.core.terminal_or_insert(id, Platform::CURRENT).last_size = Some(Size { cols: 20, rows });
+        id
+    }
+
+    fn screen_size(r: &Rig, id: u64) -> Size {
+        use twenty2nd_client::Backend;
+        r.backend.screen(id).expect("a screen").size
+    }
+
+    fn scrolls_since(r: &Rig, mark: usize) -> Vec<Call> {
+        r.backend.calls()[mark..]
+            .iter()
+            .filter(|c| matches!(c, Call::Scroll(..) | Call::Write(..)))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn page_keys_scroll_the_focused_pane_by_a_screen() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 30);
+        let mark = r.backend.calls().len();
+        r.run(Command::ScrollPageUp);
+        r.run(Command::ScrollPageDown);
+        assert_eq!(
+            scrolls_since(&r, mark),
+            vec![Call::Scroll(id, 30), Call::Scroll(id, -30)]
+        );
+    }
+
+    #[test]
+    fn top_and_bottom_scroll_all_the_way() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 30);
+        let mark = r.backend.calls().len();
+        r.run(Command::ScrollToTop);
+        r.run(Command::ScrollToBottom);
+        assert_eq!(
+            scrolls_since(&r, mark),
+            vec![Call::Scroll(id, SCROLL_ALL), Call::Scroll(id, -SCROLL_ALL)]
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_drawn_grid_uses_the_session_screen() {
+        let mut r = gpui();
+        let id = r.core.focused_pane_session().unwrap();
+        let rows = i32::from(screen_size(&r, id).rows);
+        let mark = r.backend.calls().len();
+        r.run(Command::ScrollPageUp);
+        assert_eq!(scrolls_since(&r, mark), vec![Call::Scroll(id, rows)]);
+    }
+
+    /// Copy mode (F3) owns the plain keys; these ⌘ chords leave it first, then scroll.
+    #[test]
+    fn scrolling_leaves_copy_mode() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 10);
+        for c in [
+            Command::ScrollPageUp,
+            Command::ScrollPageDown,
+            Command::ScrollToTop,
+            Command::ScrollToBottom,
+        ] {
+            r.core.terminal_mut(id).unwrap().copy = Some(CopyMode::new());
+            let mark = r.backend.calls().len();
+            let fx = r.run(c);
+            assert!(fx.repaint, "{c:?}");
+            assert!(r.core.terminal(id).unwrap().copy.is_none(), "{c:?}");
+            assert_eq!(scrolls_since(&r, mark).len(), 1, "{c:?} still scrolls");
+        }
+    }
+
+    /// A scroll chord with the find bar open is the user's move, not output (no new search).
+    #[test]
+    fn scrolling_is_user_input_for_the_find_bar() {
+        use crate::terminal::find::FindBar;
+        let mut r = gpui();
+        let id = drawn(&mut r, 10);
+        for c in [
+            Command::ScrollPageUp,
+            Command::ScrollPageDown,
+            Command::ScrollToTop,
+            Command::ScrollToBottom,
+        ] {
+            r.core.terminal_mut(id).unwrap().find = Some(FindBar::new());
+            let input = |r: &Rig| {
+                r.core
+                    .terminal(id)
+                    .unwrap()
+                    .find
+                    .as_ref()
+                    .unwrap()
+                    .recent_input()
+            };
+            assert_eq!(input(&r), 0, "{c:?}");
+            r.run(c);
+            assert_eq!(input(&r), 3, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn scrolling_waits_for_the_epoch() {
+        let mut r = gpui();
+        drawn(&mut r, 10);
+        r.core.epoch_pending = true;
+        let mark = r.backend.calls().len();
+        assert_eq!(
+            r.core.run_shortcut(Command::ScrollPageUp),
+            Effects::default()
+        );
+        assert_eq!(scrolls_since(&r, mark), vec![]);
+    }
+
+    #[test]
+    fn reset_font_size_goes_back_to_the_default() {
+        let mut r = gpui();
+        let font = |r: &Rig| lock_settings(&r.core.settings).font_size;
+        r.run(Command::TermFontBigger);
+        r.run(Command::TermFontBigger);
+        assert_eq!(font(&r), 16.0);
+        r.core.settings_changed_at = None;
+        let fx = r.run(Command::ResetFontSize);
+        assert_eq!(fx.font_step, Some(-2.0));
+        assert_eq!(font(&r), Settings::default().font_size);
+        assert!(r.core.settings_changed_at.is_some(), "the change is saved");
+        r.core.settings_changed_at = None;
+        assert_eq!(
+            r.run(Command::ResetFontSize).font_step,
+            None,
+            "already at the default"
+        );
+        assert!(
+            r.core.settings_changed_at.is_none(),
+            "a reset at the default saves nothing"
+        );
+        // Like the font steps, it names no session.
+        r.run(Command::TermFontSmaller);
+        r.core.epoch_pending = true;
+        assert!(r
+            .core
+            .run_shortcut(Command::ResetFontSize)
+            .font_step
+            .is_some());
+    }
+
+    #[test]
+    fn toggle_full_screen_asks_the_frontend() {
+        let mut r = gpui();
+        let calls = r.backend.calls();
+        let fx = r.run(Command::ToggleFullScreen);
+        assert_eq!(
+            fx,
+            Effects {
+                toggle_fullscreen: true,
+                ..Effects::default()
+            }
+        );
+        assert_eq!(r.backend.calls(), calls, "no backend call");
+        // It names no session, and CHANGES stays open under it.
+        r.run(Command::ToggleChanges);
+        r.core.epoch_pending = true;
+        assert!(
+            r.core
+                .run_shortcut(Command::ToggleFullScreen)
+                .toggle_fullscreen
+        );
+        assert!(r.core.changes.is_some());
+    }
+
+    #[test]
+    fn select_all_in_pane_selects_the_visible_screen() {
+        let mut r = gpui();
+        let id = drawn(&mut r, 10);
+        r.backend.show_text(id, "hello");
+        r.core.terminal_mut(id).unwrap().copy = Some(CopyMode::new());
+        let calls = r.backend.calls();
+        let fx = r.run(Command::SelectAllInPane);
+        assert!(fx.repaint);
+        let st = r.core.terminal(id).unwrap();
+        assert!(st.copy.is_none(), "copy mode leaves");
+        let sel = st.selection.as_ref().expect("a selection");
+        let cols = screen_size(&r, id).cols;
+        // The text row (the cursor's too); the blank rows under it are left out.
+        assert_eq!(sel.visible(), Some(((0, 0), (cols - 1, 0))));
+        assert_eq!(sel.text(), "hello");
+        assert_eq!(r.backend.calls(), calls, "nothing typed or scrolled");
+    }
+
+    #[test]
+    fn select_all_needs_a_drawn_terminal() {
+        let mut r = gpui();
+        assert_eq!(r.run(Command::SelectAllInPane), Effects::default());
     }
 }

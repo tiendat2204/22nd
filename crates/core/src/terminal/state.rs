@@ -7,12 +7,14 @@ use twenty2nd_proto::SessionId;
 use twenty2nd_term::Size;
 
 use super::colors::{ContrastCache, TermLook};
+use super::copy_mode::CopyMode;
 use super::find::FindBar;
+use super::input::EditKeys;
 use super::selection::{Anchored, Point};
 use crate::commands::Platform;
 use crate::geom::{Pos2, Vec2};
 use crate::input::Modifiers;
-use crate::prefs::settings::{FONT_MAX, FONT_MIN};
+use crate::prefs::settings::{LinksOpenApps, FONT_MAX, FONT_MIN};
 
 /// Inset between the pane edge and the grid, in points.
 pub const PADDING_X: f32 = LAYOUT_PANE_PAD;
@@ -84,6 +86,16 @@ pub struct TerminalState {
     pub blink_since: Option<f64>,
     /// The Cmd+F find bar, while open.
     pub find: Option<FindBar>,
+    /// Finishing a mouse selection copies it (`Settings::copy_on_select`; gpui only).
+    pub copy_on_select: bool,
+    /// Copy mode (F3; gpui only), while on: keys move its cursor and never reach the session.
+    pub copy: Option<CopyMode>,
+    /// G1: the text-editing chords this terminal types (`translate_with`); the core keeps
+    /// them in step with its features and keymap.
+    pub edit_keys: EditKeys,
+    /// G3: what ⌘-click on a `file://` or `mailto:` link does (`Settings::links_open_apps`;
+    /// gpui only).
+    pub links_open_apps: LinksOpenApps,
 }
 
 impl TerminalState {
@@ -105,6 +117,10 @@ impl TerminalState {
             contrast: ContrastCache::default(),
             blink_since: None,
             find: None,
+            copy_on_select: false,
+            copy: None,
+            edit_keys: EditKeys::NONE,
+            links_open_apps: LinksOpenApps::Ask,
         }
     }
 
@@ -218,5 +234,6 @@ mod tests {
         assert_eq!(s.pad, PADDING_X);
         assert!(s.preedit.is_empty());
         assert_eq!(s.blink_since, None);
+        assert!(s.copy.is_none());
     }
 }

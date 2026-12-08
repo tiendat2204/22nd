@@ -14,7 +14,7 @@ use support::Harness;
 use twenty2nd_core::notify::NotifyGlue;
 use twenty2nd_core::prefs::app_icon::AppIcon;
 use twenty2nd_core::prefs::settings::{
-    CursorStyle, Scheme, Settings, TabBarPosition, UiTextSize, Visibility,
+    CursorStyle, LinksOpenApps, Scheme, Settings, TabBarPosition, UiTextSize, Visibility,
 };
 use twenty2nd_core::prefs::update_check::UpdateChannel;
 use twenty2nd_core::settings_nav::{extra_labels, FONT_SIZES, SHORTCUTS_LABELS};
@@ -507,6 +507,73 @@ fn dropdown_picks_from_its_list() {
     assert!(settings(&mut h).cursor_blink);
     h.click_on("improve-text-contrast-toggle");
     assert!(!settings(&mut h).improve_contrast);
+}
+
+/// Rex's Terminal > Selection: Copy on selection, off until turned on.
+#[test]
+fn copy_on_selection_toggle_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    open_on(&mut h, Some(Page::Terminal));
+    assert!(!settings(&mut h).copy_on_select);
+    h.click_on("copy-on-selection-toggle");
+    assert!(settings(&mut h).copy_on_select);
+    h.click_on("copy-on-selection-toggle");
+    assert!(!settings(&mut h).copy_on_select);
+}
+
+/// G3: Rex's Terminal > Links: "Links that open apps", Ask until changed; Ask is not written.
+#[test]
+fn links_open_apps_dropdown_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    open_on(&mut h, Some(Page::Terminal));
+    assert_eq!(settings(&mut h).links_open_apps, LinksOpenApps::Ask);
+    h.click_on("links-that-open-apps-dd-trigger");
+    h.click_on("links-that-open-apps-dd-opt-2");
+    assert_eq!(settings(&mut h).links_open_apps, LinksOpenApps::Never);
+    h.click_on("links-that-open-apps-dd-trigger");
+    h.click_on("links-that-open-apps-dd-opt-1");
+    assert_eq!(settings(&mut h).links_open_apps, LinksOpenApps::Always);
+    h.advance_synced(SAVE_DEBOUNCE + Duration::from_millis(50));
+    assert_eq!(
+        Settings::load(&h.paths().root).links_open_apps,
+        LinksOpenApps::Always
+    );
+    h.click_on("links-that-open-apps-dd-trigger");
+    h.click_on("links-that-open-apps-dd-opt-0");
+    h.advance_synced(SAVE_DEBOUNCE + Duration::from_millis(50));
+    let text = std::fs::read_to_string(h.paths().root.join("settings.json")).unwrap();
+    assert!(
+        !text.contains("links_open_apps"),
+        "Ask is not written: {text}"
+    );
+}
+
+/// F1: Resume agents (Rex's Program Resume), on until turned off.
+#[test]
+fn resume_agents_toggle_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    open_on(&mut h, Some(Page::Interface));
+    assert!(settings(&mut h).resume_agents);
+    h.click_on("resume-agents-toggle");
+    assert!(!settings(&mut h).resume_agents);
+    h.click_on("resume-agents-toggle");
+    assert!(settings(&mut h).resume_agents);
+}
+
+/// G8: Autobalance splits (Rex's Interface > Splits & Focus), off until turned on.
+#[test]
+fn autobalance_splits_toggle_writes_settings() {
+    let mut h = Harness::new();
+    h.open();
+    open_on(&mut h, Some(Page::Interface));
+    assert!(!settings(&mut h).autobalance_splits);
+    h.click_on("autobalance-splits-toggle");
+    assert!(settings(&mut h).autobalance_splits);
+    h.click_on("autobalance-splits-toggle");
+    assert!(!settings(&mut h).autobalance_splits);
 }
 
 /// Hooks that record update checks.

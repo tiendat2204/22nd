@@ -4,6 +4,7 @@
 //! [`TabBarRects`] from the frame they drew, and report clicks as [`TabAction`]s.
 
 use twenty2nd_design::icons::Icon;
+use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::Theme;
 use twenty2nd_design::tokens::{LAYOUT_TITLE_HEIGHT, PLATE_ICON_ONLY, PLATE_SM_ICON_ONLY};
 use twenty2nd_design::Rgba;
@@ -47,9 +48,81 @@ pub fn session_name(info: Option<&SessionInfo>, shell: &str) -> String {
     ellipsize(last, 18)
 }
 
-/// Title to show for a session: an agent's own (OSC) title with leading spinner/status glyphs
+/// The longest program title shown, in chars (the 7501 parser's own bound on `title`).
+pub const MAX_PROGRAM_TITLE: usize = 192;
+
+/// A program's 7501 `title` made fit for a label: run through the report sanitizer again (the
+/// daemon's word is not trusted), trimmed and cut to [`MAX_PROGRAM_TITLE`]; `None` when that
+/// leaves nothing or the sanitizer refuses it.
+pub fn program_label(title: &str) -> Option<String> {
+    let clean = twenty2nd_term::program::sanitize(title)?;
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| ellipsize(clean, MAX_PROGRAM_TITLE))
+}
+
+/// The longest user label (Rename Tab / Rename Pane, G6), in chars.
+pub const MAX_LABEL: usize = 64;
+
+/// A user's tab or pane label made fit to keep and show: control characters and line or
+/// paragraph separators become spaces, bidi overrides and invisible format characters go (as
+/// in a 7501 title, [`twenty2nd_term::program::sanitize`]), and the rest is trimmed and cut to
+/// [`MAX_LABEL`] chars. `None` when nothing is left: an empty answer clears the label.
+pub fn clean_label(text: &str) -> Option<String> {
+    let spaced: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = twenty2nd_term::program::sanitize(&spaced)?;
+    let mut chars = clean.trim().chars();
+    let mut cut: Vec<char> = chars.by_ref().take(MAX_LABEL).collect();
+    // A cut inside a cluster (before a combining mark, a joiner, a variation selector or a
+    // skin tone) drops that cluster's start too; a joiner is never left at the end (it would
+    // be removed on the next load, so the label would not survive a save unchanged).
+    if chars.next().is_some_and(extends_cluster) {
+        while cut.last().is_some_and(|&c| extends_cluster(c)) {
+            cut.pop();
+        }
+        cut.pop();
+    }
+    while cut.last() == Some(&'\u{200D}') {
+        cut.pop();
+    }
+    let cut: String = cut.into_iter().collect();
+    let cut = cut.trim_end();
+    (!cut.is_empty()).then(|| cut.to_owned())
+}
+
+/// A char that belongs to the cluster before it: a combining mark, ZWJ, a variation selector
+/// or an emoji skin tone.
+fn extends_cluster(c: char) -> bool {
+    unicode_normalization::char::is_combining_mark(c)
+        || c == '\u{200D}'
+        || ('\u{FE00}'..='\u{FE0F}').contains(&c)
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+/// Title to show for a session (tab capsule and pane header): the user's label (`label`, see
+/// [`clean_label`]), else the title its program reported through OSC 7501 (`program`, see
+/// [`program_label`]), else an agent's own (OSC) title with leading spinner/status glyphs
 /// stripped, else [`session_name`].
-pub fn display_title(info: Option<&SessionInfo>, shell: &str) -> String {
+pub fn display_title(
+    label: Option<&str>,
+    info: Option<&SessionInfo>,
+    program: Option<&str>,
+    shell: &str,
+) -> String {
+    if let Some(label) = label.and_then(clean_label) {
+        return label;
+    }
+    if let Some(label) = program.and_then(program_label) {
+        return label;
+    }
     if let Some(info) = info.filter(|i| i.status.agent.is_some()) {
         let title = strip_status_glyphs(info.title.as_deref().unwrap_or(""));
         if !title.is_empty() {
@@ -112,6 +185,13 @@ pub struct TabInfo {
     pub status: PaneStatus,
     /// Closing it stops a running agent: the close plate hovers red.
     pub agent_running: bool,
+}
+
+/// The status mark a tab shows for its (most urgent) `status`: Running, Waiting, Error or
+/// Done, while "Status on tabs" (`show_status`) is on. The capsule and the sidebar's tab rows
+/// (F2) read it here, so they never disagree.
+pub fn capsule_mark(status: PaneStatus, show_status: bool) -> Option<MarkKind> {
+    Option::<MarkKind>::from(status).filter(|_| show_status && status.shows_mark())
 }
 
 /// The tab's icon (launcher rows): a bot for an agent, a terminal otherwise.
@@ -598,6 +678,23 @@ mod tests {
     use twenty2nd_proto::AgentStatus;
     use twenty2nd_term::Size;
 
+    #[test]
+    fn capsule_mark_is_the_status_while_status_on_tabs() {
+        use PaneStatus as P;
+        let cases = [
+            (P::None, None),
+            (P::Idle, None),
+            (P::Running, Some(MarkKind::Running)),
+            (P::Waiting, Some(MarkKind::Waiting)),
+            (P::Done, Some(MarkKind::Done)),
+            (P::Error, Some(MarkKind::Error)),
+        ];
+        for (status, want) in cases {
+            assert_eq!(capsule_mark(status, true), want, "{status:?}");
+            assert_eq!(capsule_mark(status, false), None, "{status:?} off");
+        }
+    }
+
     fn info(title: Option<&str>, agent: Option<AgentKind>) -> SessionInfo {
         SessionInfo {
             id: 1,
@@ -684,22 +781,132 @@ mod tests {
     #[test]
     fn agent_uses_trimmed_osc_title() {
         let i = info(Some("⠋ Fix quota bars "), Some(AgentKind::Claude));
-        assert_eq!(display_title(Some(&i), "zsh"), "Fix quota bars");
+        assert_eq!(display_title(None, Some(&i), None, "zsh"), "Fix quota bars");
     }
 
     #[test]
     fn shell_keeps_last_path_component() {
         let i = info(Some("user@host:~/src/22nd"), None);
-        assert_eq!(display_title(Some(&i), "zsh"), "22nd");
+        assert_eq!(display_title(None, Some(&i), None, "zsh"), "22nd");
     }
 
     #[test]
     fn empty_agent_title_falls_back_to_session_name() {
         for t in [None, Some(""), Some("  "), Some("⠋")] {
             let i = info(t, Some(AgentKind::Codex));
-            assert_eq!(display_title(Some(&i), "zsh"), "codex", "{t:?}");
+            assert_eq!(display_title(None, Some(&i), None, "zsh"), "codex", "{t:?}");
         }
-        assert_eq!(display_title(None, "zsh"), "zsh");
+        assert_eq!(display_title(None, None, None, "zsh"), "zsh");
+    }
+
+    #[test]
+    fn program_title_beats_the_osc_title_and_the_fallback() {
+        let agent = info(Some("⠋ Fix quota bars"), Some(AgentKind::Claude));
+        let shell = info(Some("user@host:~/src/22nd"), None);
+        let prog = Some(" Refactor the tab bar ");
+        assert_eq!(
+            display_title(None, Some(&agent), prog, "zsh"),
+            "Refactor the tab bar"
+        );
+        assert_eq!(
+            display_title(None, Some(&shell), prog, "zsh"),
+            "Refactor the tab bar"
+        );
+        assert_eq!(
+            display_title(None, None, prog, "zsh"),
+            "Refactor the tab bar"
+        );
+    }
+
+    #[test]
+    fn unusable_program_title_falls_through() {
+        let agent = info(Some("Fix quota bars"), Some(AgentKind::Claude));
+        // Blank, or refused by the 7501 sanitizer (controls, line separators): the OSC title.
+        for t in ["", "   ", "a\u{1b}[31mb", "one\ntwo", "fake\u{2028}line"] {
+            assert_eq!(
+                display_title(None, Some(&agent), Some(t), "zsh"),
+                "Fix quota bars",
+                "{t:?}"
+            );
+        }
+        assert_eq!(display_title(None, None, Some(" "), "zsh"), "zsh");
+    }
+
+    #[test]
+    fn program_title_is_cleaned_and_bounded() {
+        // Bidi overrides and invisible characters go, as in a 7501 report.
+        assert_eq!(
+            program_label("\u{202E}evil\u{200B} name").as_deref(),
+            Some("evil name")
+        );
+        let long = "x".repeat(1000);
+        let label = program_label(&long).unwrap();
+        assert_eq!(label.chars().count(), MAX_PROGRAM_TITLE);
+        assert!(label.ends_with('…'));
+        assert_eq!(program_label(" \u{200B} "), None);
+    }
+
+    /// G6: the user's label comes first: label > program title (E1) > OSC title > name.
+    #[test]
+    fn user_label_beats_every_automatic_title() {
+        let agent = info(Some("⠋ Fix quota bars"), Some(AgentKind::Claude));
+        let prog = Some("Refactor the tab bar");
+        for i in [Some(&agent), None] {
+            assert_eq!(display_title(Some("auth"), i, prog, "zsh"), "auth");
+            assert_eq!(display_title(Some("auth"), i, None, "zsh"), "auth");
+        }
+        // A blank or unusable label falls through to the next source.
+        for l in ["", "  ", "\u{1b}\u{7}"] {
+            assert_eq!(
+                display_title(Some(l), Some(&agent), prog, "zsh"),
+                "Refactor the tab bar",
+                "{l:?}"
+            );
+            assert_eq!(
+                display_title(Some(l), Some(&agent), None, "zsh"),
+                "Fix quota bars"
+            );
+            assert_eq!(display_title(Some(l), None, None, "zsh"), "zsh");
+        }
+    }
+
+    #[test]
+    fn labels_are_cleaned_and_capped() {
+        // Controls and line breaks become spaces; bidi and invisible characters go.
+        assert_eq!(
+            clean_label(" a\u{1b}[31mb\u{202E}c\nd\u{2028}e\u{200B}f\u{7} ").as_deref(),
+            Some("a [31mbc d ef")
+        );
+        assert_eq!(clean_label("  auth  ").as_deref(), Some("auth"));
+        assert_eq!(clean_label("👩‍💻 dev").as_deref(), Some("👩‍💻 dev"));
+        for blank in ["", "   ", "\u{1b}", "\n\t", "\u{200B}"] {
+            assert_eq!(clean_label(blank), None, "{blank:?}");
+        }
+        let long = clean_label(&"é".repeat(300)).unwrap();
+        assert_eq!(long.chars().count(), MAX_LABEL);
+        // The cut never leaves a trailing space.
+        let spaced = format!("{} b", "a".repeat(MAX_LABEL - 1));
+        assert_eq!(clean_label(&spaced).unwrap(), "a".repeat(MAX_LABEL - 1));
+        // Idempotent.
+        let once = clean_label(" x\u{202E}y\nz ").unwrap();
+        assert_eq!(clean_label(&once).as_deref(), Some(once.as_str()));
+        // Fix round 1 (M4): the cut never ends in a joiner or splits a base from its mark.
+        let a = |n: usize| "a".repeat(n);
+        for (text, want) in [
+            // 62 a + 👩 ZWJ | 💻: the dangling ZWJ goes.
+            (format!("{}👩\u{200D}💻", a(62)), format!("{}👩", a(62))),
+            // 63 a + e | U+0301: the e goes with its accent.
+            (format!("{}e\u{301}x", a(63)), a(63)),
+            // 63 a + 👍 | skin tone: the thumb goes too.
+            (format!("{}👍\u{1F3FD}", a(63)), a(63)),
+            // A whole cluster inside the cap is kept.
+            (format!("{}e\u{301}", a(62)), format!("{}e\u{301}", a(62))),
+        ] {
+            let got = clean_label(&text).unwrap();
+            assert_eq!(got, want, "{text:?}");
+            assert!(!got.ends_with('\u{200D}'));
+            assert_eq!(clean_label(&got).as_deref(), Some(got.as_str()), "{text:?}");
+        }
     }
 
     #[test]

@@ -4,8 +4,10 @@
 
 pub mod detector;
 pub mod hook;
+pub mod ports;
 pub mod probe;
 pub mod proc_start;
+pub mod resume;
 
 use std::sync::Arc;
 use std::time::Instant;

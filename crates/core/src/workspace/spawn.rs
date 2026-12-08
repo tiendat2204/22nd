@@ -2,7 +2,7 @@
 //! lines typed into a new shell once its prompt shows.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ pub struct Spawned {
     /// An agent this view started on purpose and the account it was started with, so the
     /// status line shows that account whatever the picker says later.
     pub launch: Option<(Tool, Launched)>,
+    /// `type_when_ready` is a resume line (F1): it is typed only once the shell reports (OSC 7)
+    /// that it sits at its prompt in this directory, and dropped at the deadline instead.
+    pub resume_cwd: Option<PathBuf>,
 }
 
 /// Input waiting for a new shell's first output (its prompt), so it is neither echoed
@@ -74,7 +77,9 @@ pub fn has_output(screen: &twenty2nd_term::Screen) -> bool {
 /// with the line to type into it once its prompt shows, so the owner sees exactly what runs:
 /// `TWENTY2ND_CLAUDE_ACCOUNT=<id> claude auth login` or
 /// `TWENTY2ND_CODEX_ACCOUNT=<id> codex login`. Blocking (spawn is a daemon round trip): run
-/// it on a job thread. The caller shows the session as a new, focused tab.
+/// it on a job thread. The caller shows the session as a new, focused tab. `env` is what every
+/// new tab gets on top (`feature_env`, `codex_hook_env`).
+#[allow(clippy::too_many_arguments)]
 pub fn login_in_new_tab(
     backend: &dyn Backend,
     accounts: &AccountsHome,
@@ -83,9 +88,12 @@ pub fn login_in_new_tab(
     account: &AccountId,
     cwd: &Path,
     tag: &str,
+    env: Vec<(String, String)>,
 ) -> anyhow::Result<Spawned> {
+    let mut command = wiring::shell_spec(cwd, Some(accounts), user_path);
+    command.env.extend(env);
     let spec = SpawnSpec {
-        command: wiring::shell_spec(cwd, Some(accounts), user_path),
+        command,
         tag: tag.to_owned(),
     };
     let id = backend.spawn(spec, SPAWN_SIZE)?;
@@ -94,6 +102,7 @@ pub fn login_in_new_tab(
         id,
         type_when_ready: Some(line.into_bytes()),
         launch: None,
+        resume_cwd: None,
     })
 }
 
@@ -135,11 +144,13 @@ impl WorkspaceCore {
                     id,
                     type_when_ready: Some(line),
                     launch: Some((tool, launched)),
+                    resume_cwd: None,
                 },
                 None => Spawned {
                     id,
                     type_when_ready: None,
                     launch: None,
+                    resume_cwd: None,
                 },
             })
         }))
@@ -211,11 +222,17 @@ impl WorkspaceCore {
             self.sessions_gen += 1;
             self.infos_at = None;
             let stale = epoch != self.epoch || self.epoch_pending;
+            // F5: the Quick Terminal's shell has no pane.
+            if self.quick.placeholder == Some(placeholder) {
+                self.quick_spawned(placeholder, result.map(|s| s.id), !cancelled && !stale);
+                continue;
+            }
             match result {
                 Ok(Spawned {
                     id,
                     type_when_ready,
                     launch,
+                    resume_cwd,
                 }) if !cancelled && !stale => {
                     let shown = self
                         .layout
@@ -224,18 +241,31 @@ impl WorkspaceCore {
                         .flat_map(|w| w.tabs_mut())
                         .any(|t| t.replace_session(placeholder, id));
                     if shown {
+                        // A tab muted while its shell started stays muted (E2).
+                        if self.program.muted.remove(&placeholder) {
+                            self.program.muted.insert(id);
+                        }
                         self.fresh_spawns.insert(id);
                         self.attach(id);
                         self.mark_changed();
-                        if let Some((tool, launched)) = launch {
-                            self.agent_accounts.expect(id, tool, launched);
-                        }
-                        if let Some(bytes) = type_when_ready {
-                            self.typing.push(PendingTyping {
-                                id,
-                                bytes,
-                                deadline: Instant::now() + self.type_wait,
-                            });
+                        match (resume_cwd, type_when_ready, launch) {
+                            // A resume line waits for its own gate (`poll_resume_typing`),
+                            // and its launch is recorded only if it is typed.
+                            (Some(cwd), Some(bytes), Some(launch)) => {
+                                self.queue_resume(id, bytes, cwd, launch);
+                            }
+                            (_, type_when_ready, launch) => {
+                                if let Some((tool, launched)) = launch {
+                                    self.agent_accounts.expect(id, tool, launched);
+                                }
+                                if let Some(bytes) = type_when_ready {
+                                    self.typing.push(PendingTyping {
+                                        id,
+                                        bytes,
+                                        deadline: Instant::now() + self.type_wait,
+                                    });
+                                }
+                            }
                         }
                     } else {
                         self.stop_session(id);

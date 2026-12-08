@@ -172,6 +172,7 @@ pub fn unpark_reply(registry: &Registry, req: u32, session: SessionId) -> Vec<Da
             let mut out = vec![DaemonMsg::Info { info }];
             if let Some(report) = registry.report(session) {
                 out.push(DaemonMsg::Report { session, report });
+                out.extend(registry.resume_msg(session));
             }
             out.push(DaemonMsg::Unparked { req, session });
             out

@@ -13,6 +13,7 @@ use crate::models::status::Notice;
 use crate::models::tabs::Program;
 use crate::prefs::settings::PaneStyle;
 use crate::settings_nav::DaemonState;
+use crate::workspace::commands::lock_settings;
 use crate::workspace::models::{
     header_fit, pane_header_right, pane_metrics, reserved_status, short_age, HeaderButton,
     PaneMetrics,
@@ -590,4 +591,256 @@ fn reported_block_notifies_through_notify_tick() {
     assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
     let n = notifier.sent.lock().unwrap()[0].clone();
     assert_eq!((n.session, n.body.as_str()), (id, "Allow Bash?"));
+}
+
+/// G10 fix round 2: `notify_tick` settles report changes before the glue polls, so a phase
+/// the debounce held is not released on the tick whose report already went Idle.
+#[test]
+fn held_phase_is_not_released_on_the_tick_the_report_goes_idle() {
+    use std::time::{Duration, Instant};
+    use twenty2nd_proto::ProgramState as P;
+    let mut r = Rig::new();
+    let id = r.core.focused_pane_session().unwrap();
+    r.agent(id, ProtoState::Running);
+    let fake = crate::notify::fakes::rig();
+    let notifier = std::sync::Arc::clone(&fake.notifier);
+    r.core.set_notify(fake.glue);
+    r.core.set_features(program_status());
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let step = |r: &mut Rig, s: u64, p: P| {
+        r.backend.set_report(id, program_report(p, Some("why")));
+        r.core.notify_tick(at(s), false)
+    };
+    step(&mut r, 0, P::Working);
+    step(&mut r, 1, P::Blocked);
+    assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
+    step(&mut r, 2, P::Working);
+    assert_eq!(step(&mut r, 3, P::Blocked), Some(at(11)));
+    // Due at 11 s, but the report is Idle by then: nothing.
+    step(&mut r, 11, P::Idle);
+    step(&mut r, 12, P::Idle);
+    assert_eq!(crate::notify::fakes::wait_sent(&notifier, 1), 1);
+}
+
+/// F2's switch on (the gpui app's `Features::sidebar_tabs`).
+fn sidebar_tabs() -> crate::features::Features {
+    crate::features::Features {
+        sidebar_tabs: true,
+        ..crate::features::Features::NONE
+    }
+}
+
+#[test]
+fn sidebar_tabs_list_the_selected_worktrees_tabs_like_the_capsules() {
+    let mut r = Rig::new();
+    r.command(Command::NewTab);
+    // egui (no feature): no tab rows, whatever the setting says.
+    assert!(crate::prefs::settings::Settings::default().sidebar_tabs);
+    assert!(r.core.sidebar_model().tabs.is_empty());
+    r.core.set_features(sidebar_tabs());
+    let tabs: Vec<_> = r.wt().tabs().cloned().collect();
+    assert_eq!(tabs.len(), 2);
+    // The first tab runs Claude with a title of its own.
+    let id = tabs[0].focused_session().unwrap();
+    {
+        let info = r.core.infos.get_mut(&id).unwrap();
+        info.title = Some("fix the bug".into());
+        info.status.agent = Some(AgentKind::Claude);
+        info.status.state = ProtoState::Running;
+    }
+    r.core.update_pane_statuses(None, 0.0);
+    let model = r.core.sidebar_model();
+    assert_eq!(model.tabs.len(), 2);
+    for (row, tab) in model.tabs.iter().zip(&tabs) {
+        let info = r.core.tab_info(tab);
+        assert_eq!(row.pane, tab.leaves()[0].0);
+        assert_eq!(row.label, info.title, "the capsule's title");
+        assert_eq!(row.icon, crate::models::tabs::tab_icon(&info));
+        assert_eq!(
+            row.mark,
+            crate::models::tabs::capsule_mark(info.status, true)
+        );
+    }
+    assert_eq!(model.tabs[0].label, "fix the bug");
+    assert_eq!(model.tabs[0].mark, Some(MarkKind::Running));
+    assert_eq!(model.tabs[1].mark, None);
+    // ⌘T made the second tab the active one.
+    let selected: Vec<bool> = model.tabs.iter().map(|t| t.selected).collect();
+    assert_eq!(selected, [false, true]);
+    // "Status on tabs" off: no mark here either, as on the capsule.
+    lock_settings(&r.core.settings).status_on_tabs = false;
+    r.core.refresh_prefs();
+    assert!(r.core.sidebar_model().tabs.iter().all(|t| t.mark.is_none()));
+    // The setting off: today's sidebar.
+    lock_settings(&r.core.settings).sidebar_tabs = false;
+    r.core.refresh_prefs();
+    assert!(r.core.sidebar_model().tabs.is_empty());
+    lock_settings(&r.core.settings).sidebar_tabs = true;
+    r.core.refresh_prefs();
+    // Another worktree selected: its own (one) tab.
+    r.select("/r/app-x");
+    let model = r.core.sidebar_model();
+    assert_eq!(model.tabs.len(), 1);
+    assert!(model.tabs[0].selected);
+}
+
+#[test]
+fn toggle_sidebar_tabs_flips_the_setting_only_with_the_feature() {
+    let mut r = Rig::new();
+    // egui: the command does nothing.
+    let fx = r.run(Command::ToggleSidebarTabs);
+    assert!(!fx.settings_touched);
+    assert!(lock_settings(&r.core.settings).sidebar_tabs);
+    r.core.set_features(sidebar_tabs());
+    assert_eq!(r.core.sidebar_model().tabs.len(), 1);
+    let fx = r.run(Command::ToggleSidebarTabs);
+    assert!(fx.settings_touched && fx.repaint);
+    assert!(!lock_settings(&r.core.settings).sidebar_tabs);
+    assert!(!r.core.prefs.sidebar_tabs);
+    assert!(r.core.sidebar_model().tabs.is_empty());
+    r.run(Command::ToggleSidebarTabs);
+    assert!(lock_settings(&r.core.settings).sidebar_tabs);
+    assert_eq!(r.core.sidebar_model().tabs.len(), 1);
+}
+
+#[test]
+fn clicking_a_tab_row_focuses_that_tab() {
+    use crate::models::sidebar::SidebarAction;
+    let mut r = Rig::new();
+    r.core.set_features(sidebar_tabs());
+    let first = r.tab().leaves()[0].0;
+    let main = r.core.layout.selected.clone().unwrap();
+    r.command(Command::NewTab);
+    r.select("/r/app-x");
+    r.core.open_changes();
+    assert!(r.core.changes.is_some());
+    let fx = r.core.sidebar_action(SidebarAction::SelectTab {
+        worktree: main.clone(),
+        pane: first,
+    });
+    assert_eq!(r.core.layout.selected.as_ref(), Some(&main));
+    assert_eq!(r.wt().focused_group().active, 0);
+    // CHANGES gives way to the tab, as from the launcher.
+    assert!(r.core.changes.is_none());
+    assert!(fx.toggle_changes);
+    let model = r.core.sidebar_model();
+    let selected: Vec<bool> = model.tabs.iter().map(|t| t.selected).collect();
+    assert_eq!(selected, [true, false]);
+}
+
+/// A click that lands after its tab closed (the row was drawn the frame before): the
+/// worktree is selected and nothing else happens, no panic, the active tab stays.
+#[test]
+fn clicking_a_closed_tabs_row_is_a_no_op() {
+    use crate::models::sidebar::SidebarAction;
+    let mut r = Rig::new();
+    r.core.set_features(sidebar_tabs());
+    r.command(Command::NewTab);
+    let main = r.core.layout.selected.clone().unwrap();
+    let rows = r.core.sidebar_model().tabs;
+    assert_eq!(rows.len(), 2);
+    let stale = rows[1].pane;
+    // ⌘⇧W closes the active (second) tab; wait for it to go.
+    r.run(Command::CloseTab);
+    r.until(|c| c.sidebar_model().tabs.len() == 1);
+    let active = r.wt().focused_group().active;
+    r.core.sidebar_action(SidebarAction::SelectTab {
+        worktree: main.clone(),
+        pane: stale,
+    });
+    assert_eq!(r.core.layout.selected.as_ref(), Some(&main));
+    assert_eq!(r.wt().focused_group().active, active);
+    assert_eq!(r.core.sidebar_model().tabs.len(), 1);
+    assert!(r.core.sidebar_model().tabs[0].selected);
+}
+
+/// Several groups: the rows list every group's tabs in reading order, and only the focused
+/// group's active tab is selected; a click on the other group's tab focuses that group.
+#[test]
+fn sidebar_tabs_span_every_group() {
+    use crate::models::sidebar::SidebarAction;
+    let mut r = Rig::two_groups();
+    r.core.set_features(sidebar_tabs());
+    let groups = r.group_sessions();
+    let model = r.core.sidebar_model();
+    let panes: Vec<_> = r.wt().tabs().map(|t| t.leaves()[0].0).collect::<Vec<_>>();
+    assert_eq!(model.tabs.len(), groups.iter().map(Vec::len).sum::<usize>());
+    assert_eq!(
+        model.tabs.iter().map(|t| t.pane).collect::<Vec<_>>(),
+        panes,
+        "group by group"
+    );
+    // The right group (focused) holds the third tab; the left group's active tab is not
+    // selected.
+    let selected: Vec<bool> = model.tabs.iter().map(|t| t.selected).collect();
+    assert_eq!(selected, [false, false, true]);
+    let ids = r.group_ids();
+    let worktree = r.core.layout.selected.clone().unwrap();
+    r.core.sidebar_action(SidebarAction::SelectTab {
+        worktree,
+        pane: model.tabs[0].pane,
+    });
+    assert_eq!(r.wt().focused, ids[0]);
+    assert_eq!(r.wt().focused_group().active, 0);
+    let selected: Vec<bool> = r
+        .core
+        .sidebar_model()
+        .tabs
+        .iter()
+        .map(|t| t.selected)
+        .collect();
+    assert_eq!(selected, [true, false, false]);
+}
+
+/// F6: the ports chip reads the first (lowest) port and how many more; it opens localhost.
+#[test]
+fn ports_chip_text_and_url() {
+    use crate::workspace::models::{port_url, ports_chip_text};
+    assert_eq!(ports_chip_text(&[]), None);
+    assert_eq!(ports_chip_text(&[5173]).as_deref(), Some(":5173"));
+    assert_eq!(ports_chip_text(&[3000, 5173]).as_deref(), Some(":3000 +1"));
+    assert_eq!(ports_chip_text(&[80, 443, 3000]).as_deref(), Some(":80 +2"));
+    assert_eq!(port_url(5173), "http://localhost:5173");
+}
+
+/// F6: the chip is shown only while the title keeps its minimum width (it goes before any
+/// button would).
+#[test]
+fn ports_chip_fits_only_beside_a_whole_title() {
+    use crate::workspace::models::{ports_chip_fits, HEADER_CHIP_GAP, HEADER_TITLE_MIN};
+    let chip = 50.0;
+    // A short title: room for the title, the gap and the chip.
+    assert!(ports_chip_fits(60.0 + HEADER_CHIP_GAP + chip, chip, 60.0));
+    assert!(!ports_chip_fits(
+        60.0 + HEADER_CHIP_GAP + chip - 1.0,
+        chip,
+        60.0
+    ));
+    // A long title is held to HEADER_TITLE_MIN, as the buttons' fit does.
+    assert!(ports_chip_fits(
+        HEADER_TITLE_MIN + HEADER_CHIP_GAP + chip,
+        chip,
+        5000.0
+    ));
+    assert!(!ports_chip_fits(HEADER_TITLE_MIN, chip, 5000.0));
+}
+
+/// F6: a pane's ports come from the backend (the daemon's `Ports`) only with
+/// `Features::ports_chip`; off (the egui app) there are none.
+#[test]
+fn pane_ports_need_the_feature() {
+    use crate::features::Features;
+    let mut r = Rig::new();
+    let id = r.tab_sessions()[0];
+    r.backend.set_ports(id, vec![3000, 5173]);
+    assert!(r.core.pane_ports(id).is_empty(), "off by default");
+    r.core.set_features(Features {
+        ports_chip: true,
+        ..Features::NONE
+    });
+    assert_eq!(r.core.pane_ports(id), vec![3000, 5173]);
+    assert!(r.core.pane_ports(id + 100).is_empty());
+    r.backend.set_ports(id, Vec::new());
+    assert!(r.core.pane_ports(id).is_empty());
 }

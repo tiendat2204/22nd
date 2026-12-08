@@ -695,6 +695,40 @@ fn rebuild_uses_saved_cwd_or_worktree() {
         .all(|s| s.tag == t.app_x.to_str().unwrap() || s.tag == t.app.to_str().unwrap()));
 }
 
+/// G6: a rebuild keeps the saved tree, so the tab's and the panes' labels stay on them.
+#[test]
+fn rebuild_keeps_labels() {
+    let t = RealTree::new();
+    let mut r = built(
+        &t,
+        Features {
+            rebuild_layout: true,
+            ..super::labels::FULL
+        },
+    );
+    r.rename(Command::RenameTab, "auth");
+    r.rename(Command::RenamePane, "server");
+    let tab = r.tab();
+    let pane = tab.focused;
+    let before = sessions_by_pane(&r);
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    r.settle();
+    let after = sessions_by_pane(&r);
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    assert!(after.values().all(|&s| s >= 100), "{after:?}");
+    let wt = &r.core.layout.worktrees[&t.app_x];
+    let (gid, i) = wt.locate_pane(pane).unwrap();
+    let tab = &wt.group(gid).unwrap().tabs[i];
+    assert_eq!(tab.label.as_deref(), Some("auth"));
+    assert_eq!(tab.pane_label(pane), Some("server"));
+    assert_eq!(r.core.tab_info(tab).title, "auth");
+    assert_eq!(r.core.pane_title(after[&pane]), "server");
+}
+
 #[test]
 fn rebuild_caps_and_reports() {
     let t = RealTree::new();
@@ -1086,4 +1120,191 @@ fn layout_is_not_saved_while_rebuilt_shells_start() {
         !ids.is_empty() && ids.iter().all(|s| !is_provisional(*s)),
         "{ids:?}"
     );
+}
+
+/// F1: the split tab's two panes, both with a saved conversation: `a` recorded in `sub`, its
+/// saved directory; `b` recorded in `sub` too, but with no saved directory its shell starts in
+/// the worktree, so it must not resume.
+fn with_resume_records(t: &RealTree, r: &mut Rig) -> (PaneId, PaneId) {
+    use crate::workspace::resume::PaneResume;
+    use twenty2nd_proto::ResumeId;
+    let sub = t.app_x.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let first = r
+        .wt()
+        .tabs()
+        .find(|t| t.leaves().len() == 2)
+        .unwrap()
+        .clone();
+    let (a, b) = (first.leaves()[0].0, first.leaves()[1].0);
+    r.core.layout.pane_cwd.insert(a.0, sub.clone());
+    for (pane, agent, id) in [
+        (a, AgentKind::Claude, RESUME_A),
+        (b, AgentKind::Codex, RESUME_B),
+    ] {
+        r.core.layout.pane_resume.insert(
+            pane.0,
+            PaneResume {
+                agent,
+                id: ResumeId::parse(id).unwrap(),
+                cwd: sub.clone(),
+                account: None,
+            },
+        );
+    }
+    (a, b)
+}
+
+const RESUME_A: &str = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+const RESUME_B: &str = "0190a8b2-1c3d-7e4f-8a9b-0c1d2e3f4a5b";
+
+/// Resume lines queued behind their prompt gate; nothing goes through the plain typing path.
+fn typed(r: &Rig) -> Vec<(SessionId, String)> {
+    assert!(
+        r.core.typing.is_empty(),
+        "a resume line never takes the plain path"
+    );
+    r.core
+        .resume_typing
+        .iter()
+        .map(|t| (t.id, String::from_utf8(t.bytes.clone()).unwrap()))
+        .collect()
+}
+
+fn writes_since(r: &Rig, mark: usize) -> Vec<(SessionId, String)> {
+    r.backend.calls()[mark..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::Write(id, b) => Some((*id, String::from_utf8(b.clone()).unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The shell of session `id` reports (OSC 7, at its prompt) that it sits in `dir`.
+fn prompt_in(r: &Rig, id: SessionId, dir: &Path) {
+    r.backend.set_report(
+        id,
+        twenty2nd_proto::SessionReport {
+            program: None,
+            cwd: Some(dir.to_str().unwrap().to_owned()),
+        },
+    );
+}
+
+/// F1: the rebuild queues `/usr/bin/env 'claude' --resume <id>` for the pane recorded in its own
+/// directory, nothing for the one whose shell starts elsewhere, and types it only once that
+/// shell reports its prompt in exactly the recorded directory. The records are consumed, so a
+/// second restart resumes nothing (one attempt).
+#[test]
+fn rebuild_resumes_a_recorded_agent_once_in_its_directory() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    let (a, b) = with_resume_records(&t, &mut r);
+    let sub = t.app_x.join("sub");
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    let now = sessions_by_pane(&r);
+    // No alias, function or abbreviation named `claude` can rewrite the line: it is an
+    // argument of `env`.
+    let line = format!("/usr/bin/env 'claude' --resume {RESUME_A}\r");
+    assert_eq!(typed(&r), vec![(now[&a], line.clone())]);
+    assert!(!typed(&r).iter().any(|(id, _)| *id == now[&b]));
+    assert!(r.core.layout.pane_resume.is_empty(), "consumed");
+    let leaves = now.len();
+    assert_eq!(
+        r.core.message.as_deref(),
+        Some(
+            format!("The daemon restarted: rebuilt {leaves} terminals (resuming 1 agent)").as_str()
+        )
+    );
+    // Output alone (tmux, an rc prompt) types nothing; nor does a prompt in another directory.
+    let mark = r.backend.calls().len();
+    r.backend.show_text(now[&a], "[tmux] main");
+    prompt_in(&r, now[&a], &t.app_x);
+    for _ in 0..3 {
+        r.tick();
+    }
+    assert!(writes_since(&r, mark).is_empty());
+    assert_eq!(typed(&r).len(), 1, "still waiting");
+    // Its prompt in the recorded directory: typed once.
+    prompt_in(&r, now[&a], &sub);
+    r.tick();
+    r.tick();
+    assert_eq!(writes_since(&r, mark), vec![(now[&a], line)]);
+    assert!(typed(&r).is_empty());
+    // Again: nothing left to resume, whatever came of the first attempt.
+    r.backend.restart_daemon();
+    *lock(&r.backend.next) = 200;
+    r.backend.set_epoch(Some(3));
+    r.tick();
+    r.until(|c| c.pending_spawns.is_empty() && c.layout.epoch == Some(3));
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+    let msg = r.core.message.clone().unwrap_or_default();
+    assert!(msg.ends_with("(agents need restarting)"), "{msg}");
+}
+
+/// F1: a shell that never reports its prompt in the recorded directory before the deadline
+/// gets nothing typed; the line is dropped for good.
+#[test]
+fn resume_is_dropped_when_the_prompt_never_shows_in_its_directory() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    let (a, _) = with_resume_records(&t, &mut r);
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    let id = sessions_by_pane(&r)[&a];
+    assert_eq!(typed(&r).len(), 1);
+    let mark = r.backend.calls().len();
+    r.core.resume_typing[0].deadline = Instant::now();
+    r.tick();
+    assert!(typed(&r).is_empty(), "dropped");
+    // Even a prompt in the right place afterwards types nothing.
+    prompt_in(&r, id, &t.app_x.join("sub"));
+    r.tick();
+    assert!(writes_since(&r, mark).is_empty());
+}
+
+/// F1: with Resume agents off the rebuild starts plain shells (and drops the records).
+#[test]
+fn rebuild_does_not_resume_with_the_setting_off() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    with_resume_records(&t, &mut r);
+    crate::workspace::commands::lock_settings(&r.core.settings).resume_agents = false;
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+    assert!(r.core.layout.pane_resume.is_empty());
+}
+
+/// F1: a recorded directory that is gone resumes nothing (its pane starts in the worktree).
+#[test]
+fn rebuild_does_not_resume_when_the_directory_is_gone() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    with_resume_records(&t, &mut r);
+    std::fs::remove_dir(t.app_x.join("sub")).unwrap();
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+}
+
+/// F1: the recorded directory passes the plan, but the shell cannot start there and falls
+/// back to the worktree root: nothing is queued for it.
+#[test]
+fn rebuild_does_not_resume_when_the_shell_falls_back_at_spawn() {
+    let t = RealTree::new();
+    let mut r = built(&t, rebuild_on());
+    with_resume_records(&t, &mut r);
+    lock(&r.backend.fail_spawn_in).push(t.app_x.join("sub"));
+    let n_specs = lock(&r.backend.specs).len();
+    restart(&mut r, 100, &[]);
+    r.until(|c| c.pending_spawns.is_empty());
+    assert!(typed(&r).is_empty(), "{:?}", typed(&r));
+    // Every shell came up, the refused one in the worktree root.
+    let specs = lock(&r.backend.specs)[n_specs..].to_vec();
+    assert!(specs
+        .iter()
+        .all(|s| s.command.cwd.as_deref() != Some(t.app_x.join("sub").as_path())));
 }

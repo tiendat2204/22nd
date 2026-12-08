@@ -569,3 +569,242 @@ fn focus_session_of_unknown_id_is_false() {
     assert_eq!(state(&r), after_close);
     assert!(r.core.focus_session(kept));
 }
+
+/// E3 (Rex parity): Split Best Fit cuts the focused pane across its longer side, its shell
+/// started exactly as ⌘D's; Balance Splits evens the ratios and keeps the panes and the focus.
+#[test]
+fn best_fit_split_and_balance_splits() {
+    use crate::features::Features;
+    use crate::workspace::panes::{Dir, Node};
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        full_palette: true,
+        ..Features::NONE
+    });
+    // The rig's pane area is 1000 x 736: side by side.
+    r.command(Command::SplitBestFit);
+    assert!(matches!(
+        r.tab().root,
+        Node::Split {
+            dir: Dir::Right,
+            ..
+        }
+    ));
+    // The focused right half is 496 wide, 736 tall: stacked.
+    r.command(Command::SplitBestFit);
+    let best = lock(&r.backend.specs).last().cloned().unwrap();
+    match &r.tab().root {
+        Node::Split { b, .. } => assert!(matches!(**b, Node::Split { dir: Dir::Down, .. })),
+        other => panic!("unexpected {other:?}"),
+    }
+    r.command(Command::SplitDown);
+    let plain = lock(&r.backend.specs).last().cloned().unwrap();
+    assert_eq!(best, plain, "the same shell, cwd and tag as a plain split");
+    // A | (B / (C / D)), skewed: Balance gives the column half the width and each of B, C and
+    // D a third of its height.
+    r.core.active_tab_mut().unwrap().set_ratio(&[], 0.8);
+    let leaves = r.tab().leaves();
+    let focused = r.tab().focused;
+    r.run(Command::BalanceSplits);
+    let tab = r.tab();
+    assert_eq!(tab.leaves(), leaves);
+    assert_eq!(tab.focused, focused);
+    let body = r.core.focused_body();
+    let rects = tab.rects(body);
+    assert!((rects[0].1.width() - rects[1].1.width()).abs() < 1.0);
+    let h: Vec<f32> = rects[1..].iter().map(|(_, r)| r.height()).collect();
+    for y in &h {
+        assert!(
+            (y - h[0]).abs() <= crate::workspace::panes::DIVIDER,
+            "{h:?}"
+        );
+    }
+    // Without the flag (the egui app) neither command does anything.
+    r.core.set_features(Features::NONE);
+    r.core.active_tab_mut().unwrap().set_ratio(&[], 0.8);
+    let before = r.tab();
+    r.run(Command::BalanceSplits);
+    r.run(Command::SplitBestFit);
+    r.settle();
+    assert_eq!(r.tab(), before);
+}
+
+/// The ratio of the split at `path` in `tab`, and whether its divider was dragged.
+fn split_at(tab: &crate::workspace::panes::Tab, path: &[bool]) -> (f32, bool) {
+    use crate::workspace::panes::Node;
+    let mut node = &tab.root;
+    for &side in path {
+        match node {
+            Node::Split { a, b, .. } => node = if side { b } else { a },
+            Node::Leaf { .. } => panic!("no split at {path:?}"),
+        }
+    }
+    match node {
+        Node::Split {
+            ratio, user_sized, ..
+        } => (*ratio, *user_sized),
+        Node::Leaf { .. } => panic!("no split at {path:?}"),
+    }
+}
+
+/// The widths of the selected tab's panes in the focused body, and whether they are equal
+/// (within a divider).
+fn pane_widths(r: &Rig) -> (Vec<f32>, bool) {
+    let w: Vec<f32> = r
+        .tab()
+        .rects(r.core.focused_body())
+        .iter()
+        .map(|(_, r)| r.width())
+        .collect();
+    let even = w
+        .iter()
+        .all(|x| (x - w[0]).abs() <= crate::workspace::panes::DIVIDER);
+    (w, even)
+}
+
+/// G8 (Rex's Autobalance Splits): with it on, ⌘D thrice gives even columns, a dragged
+/// divider survives a split elsewhere, a close evens the rest, and Balance Splits resets.
+#[test]
+fn autobalance_splits_evens_on_split_and_close_keeping_dragged_dividers() {
+    use crate::features::Features;
+    use crate::workspace::commands::lock_settings;
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        autobalance_splits: true,
+        full_palette: true,
+        ..Features::NONE
+    });
+    lock_settings(&r.core.settings).autobalance_splits = true;
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let (w, even) = pane_widths(&r);
+    assert_eq!(w.len(), 3);
+    assert!(even, "three equal columns: {w:?}");
+    assert!(r.core.changed_at.is_some(), "the layout is saved");
+    // Drag the first divider, then split the last pane: the dragged ratio stays.
+    let group = r.wt().focused;
+    r.core.drag_pane_divider(group, &[], 0.25);
+    assert_eq!(split_at(&r.tab(), &[]), (0.25, true));
+    r.command(Command::SplitRight);
+    assert_eq!(split_at(&r.tab(), &[]), (0.25, true));
+    let (w, _) = pane_widths(&r);
+    assert_eq!(w.len(), 4);
+    let rest = &w[1..];
+    assert!(
+        rest.iter()
+            .all(|x| (x - rest[0]).abs() <= crate::workspace::panes::DIVIDER),
+        "the other three share the rest: {w:?}"
+    );
+    // Close the focused (last) pane: the remaining right part is evened, the drag kept.
+    let gone = r.core.focused_pane_session().unwrap();
+    r.command(Command::ClosePane);
+    r.until(|c| c.focused_session_now() != Some(gone) && c.closing.is_empty());
+    assert_eq!(r.tab().leaves().len(), 3);
+    assert_eq!(split_at(&r.tab(), &[]), (0.25, true));
+    assert!((split_at(&r.tab(), &[true]).0 - 0.5).abs() < 1e-5);
+    // Balance Splits evens everything and clears the mark.
+    r.run(Command::BalanceSplits);
+    let (ratio, dragged) = split_at(&r.tab(), &[]);
+    assert!((ratio - 1.0 / 3.0).abs() < 1e-5, "{ratio}");
+    assert!(!dragged);
+    assert!(pane_widths(&r).1);
+}
+
+/// Autobalance Splits off (the default), or without its feature (the egui app, even with the
+/// setting hand-edited on): a split halves the focused pane and a drag marks nothing, as before.
+#[test]
+fn without_autobalance_splits_halve_and_drags_are_unmarked() {
+    use crate::features::Features;
+    use crate::workspace::commands::lock_settings;
+    for (features, setting) in [
+        (
+            Features {
+                autobalance_splits: true,
+                ..Features::NONE
+            },
+            false,
+        ),
+        (Features::NONE, true),
+    ] {
+        let mut r = Rig::new();
+        r.core.set_features(features);
+        lock_settings(&r.core.settings).autobalance_splits = setting;
+        r.command(Command::SplitRight);
+        r.command(Command::SplitRight);
+        assert_eq!(split_at(&r.tab(), &[]), (0.5, false));
+        assert_eq!(split_at(&r.tab(), &[true]), (0.5, false));
+        assert!(!pane_widths(&r).1, "half, quarter, quarter");
+        let group = r.wt().focused;
+        r.core.drag_pane_divider(group, &[], 0.25);
+        assert_eq!(
+            split_at(&r.tab(), &[]),
+            (0.25, features.autobalance_splits),
+            "only the gpui feature marks a drag"
+        );
+        let json = serde_json::to_string(&r.core.layout).unwrap();
+        assert_eq!(
+            json.contains("user_sized"),
+            features.autobalance_splits,
+            "{json}"
+        );
+    }
+}
+
+/// Review I1 and M3 through `WorkspaceCore`: ⌘D nests, so the B | C divider of A | (B | C) is
+/// not at the root. Dragged, it stays where it is on screen when B is split, and when a
+/// session gone from the sessions poll (killed elsewhere) takes B's new neighbour away.
+#[test]
+fn autobalance_keeps_a_nested_dragged_divider_through_splits_and_the_sessions_poll() {
+    use crate::features::Features;
+    use crate::workspace::commands::lock_settings;
+    let mut r = Rig::new();
+    r.core.set_features(Features {
+        autobalance_splits: true,
+        ..Features::NONE
+    });
+    lock_settings(&r.core.settings).autobalance_splits = true;
+    r.command(Command::SplitRight);
+    r.command(Command::SplitRight);
+    let body = r.core.focused_body();
+    let divider = |r: &Rig| {
+        r.tab()
+            .dividers(body)
+            .into_iter()
+            .find(|(p, _, _)| p == &[true])
+            .map(|(_, d, _)| d.min.x)
+            .unwrap()
+    };
+    let group = r.wt().focused;
+    r.core.drag_pane_divider(group, &[true], 0.7);
+    let x = divider(&r);
+    // Focus B (left of the dragged divider, now the widest pane) and split it.
+    let b = r.tab().leaves()[1].0;
+    r.core.active_tab_mut().unwrap().focused = b;
+    r.command(Command::SplitRight);
+    assert_eq!(r.tab().leaves().len(), 4);
+    assert!((divider(&r) - x).abs() < 1e-3, "{} vs {x}", divider(&r));
+    let w: Vec<f32> = r.tab().rects(body).iter().map(|(_, r)| r.width()).collect();
+    assert!(
+        (w[0] - w[1]).abs() < 1e-3 && (w[1] - w[2]).abs() < 1e-3,
+        "A, B and B' share the left part: {w:?}"
+    );
+    // B's new neighbour's session vanishes from the poll: the tab is evened again, the
+    // dragged divider still in place.
+    let gone = r.tab().leaves()[2].1;
+    let sessions: Vec<_> = r
+        .core
+        .infos
+        .values()
+        .filter(|i| i.id != gone)
+        .cloned()
+        .collect();
+    r.core.apply_sessions(sessions);
+    let tab = r.tab();
+    assert_eq!(tab.leaves().len(), 3);
+    assert!((divider(&r) - x).abs() < 1e-3);
+    let w: Vec<f32> = tab.rects(body).iter().map(|(_, r)| r.width()).collect();
+    assert!(
+        (w[0] - w[1]).abs() < 1e-3,
+        "A and B share the left part: {w:?}"
+    );
+}

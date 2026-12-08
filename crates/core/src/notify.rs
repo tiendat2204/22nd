@@ -462,6 +462,24 @@ impl NotifyGlue {
         self.policy.has_unread(worktree)
     }
 
+    /// A new daemon epoch: its ids name other sessions, so nothing known about the old ones
+    /// carries over (the policy's tracks and last known agents, kinds, phases, keep-awake),
+    /// even if the new sessions are listed under the same ids before the next `tick`.
+    pub fn forget_sessions(&mut self) {
+        for id in std::mem::take(&mut self.seen).into_keys() {
+            self.keep.set_running(id, false);
+        }
+        self.policy.forget_all();
+        self.kinds.clear();
+        self.facts.clear();
+        self.facts_key = None;
+        self.phases.clear();
+        self.run_start.clear();
+        self.owed.clear();
+        self.last_notice.clear();
+        self.last_state.clear();
+    }
+
     pub fn chip(&self) -> NotifyChip {
         let c = &self.policy.config;
         NotifyChip {
@@ -548,6 +566,26 @@ impl NotifyGlue {
         self.policy.set_muted(id, muted);
     }
 
+    /// Before `tick` (whose poll releases phases the debounce held): drop the held phase of
+    /// every session whose report changed since, or that no longer reports, so a phase is
+    /// never announced on the tick its report already left. `tick_phases` still sees and
+    /// handles the change itself. A no-op unless [`Self::set_features`] turned
+    /// `program_status` on.
+    pub fn settle_phases(&mut self, facts: &[PhaseFact]) {
+        if !self.program {
+            return;
+        }
+        for (&id, r) in &self.phases {
+            if facts
+                .iter()
+                .find(|f| f.id == id)
+                .is_none_or(|f| f.phase != r.phase)
+            {
+                self.policy.cancel_phase(id);
+            }
+        }
+    }
+
     /// Program phases (`WorkspaceCore::phase_facts`, called from `notify_tick` only with
     /// `Features::program_status`; a no-op unless [`Self::set_features`] turned it on). A
     /// change of a live reporter's phase is announced by the matrix (Blocked / Error with the
@@ -555,7 +593,9 @@ impl NotifyGlue {
     /// a session is not a change. While muted (see `muted`) the detector's Waiting, Bell and
     /// Done of that session are withheld by the policy, whose track still follows the states:
     /// one change is never announced twice, and a session handed back while waiting still
-    /// gets its WAIT. Returns the policy's next deadline (a hand-back can make a held WAIT due).
+    /// gets its WAIT. A phase the debounce held back is announced when it ends (`tick` polls)
+    /// unless the report changes first (G10). Returns the policy's next deadline (a hand-back
+    /// can make a held WAIT due, a held phase is due when its debounce ends).
     pub fn tick_phases(
         &mut self,
         now: Instant,
@@ -605,6 +645,8 @@ impl NotifyGlue {
             let reporter = self.phases[&f.id].live;
             if changed {
                 self.owed.remove(&f.id);
+                // A phase the debounce held is no longer the current one (G10).
+                self.policy.cancel_phase(f.id);
                 if reporter {
                     // Any reported change (Idle included) speaks for the turn the detector's
                     // held WAIT is about.
@@ -630,7 +672,11 @@ impl NotifyGlue {
                 },
                 ctx,
             );
-            if got.is_empty() && watched(f.id) && matches!(phase, Phase::Blocked | Phase::Error) {
+            if got.is_empty()
+                && watched(f.id)
+                && matches!(phase, Phase::Blocked | Phase::Error)
+                && !self.policy.is_silenced(f.id)
+            {
                 self.owed.insert(f.id);
             } else {
                 self.owed.remove(&f.id);
@@ -646,6 +692,7 @@ impl NotifyGlue {
         for id in gone {
             let last = self.reported(id);
             self.phases.remove(&id);
+            self.policy.cancel_phase(id);
             self.set_mute(id, false, last);
         }
         self.owed.retain(|id| live.contains(id));
@@ -740,6 +787,20 @@ impl NotifyGlue {
         }
         own.insert(n.session, now);
         false
+    }
+
+    /// The sessions of muted tabs (`WorkspaceCore`'s Mute Tab): from now on nothing of
+    /// theirs is announced (phase, notice, detector, bell), sounded or marked unread. Their
+    /// states are still followed. Copied only when it changed. Nothing seen while muted is
+    /// owed: a session muted or unmuted here leaves `owed`, so focus leaving it later brings
+    /// no late banner.
+    pub fn set_silenced(&mut self, sessions: &HashSet<SessionId>) {
+        if self.policy.silenced() != sessions {
+            let old = self.policy.silenced();
+            self.owed
+                .retain(|id| !old.contains(id) && !sessions.contains(id));
+            self.policy.set_silenced(sessions.clone());
+        }
     }
 
     /// Drop the notifications still waiting for the delivery worker (the frontend, when the
@@ -1615,6 +1676,91 @@ mod tests {
         assert_eq!(wait_sent(&r.notifier, 1), 1);
     }
 
+    /// G10: a phase change inside the debounce is announced when the debounce ends (time
+    /// stepped through `tick` and `tick_phases`); any reported change, Idle included, drops
+    /// what is held.
+    #[test]
+    fn debounced_phase_is_announced_when_the_debounce_ends() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let run = facts(AgentState::Running, false);
+        let step = |r: &mut Rig, ms: u64, phase: Option<Phase>, msg: Option<&str>| {
+            r.glue.tick(at(ms), &run, None, None, false);
+            r.glue
+                .tick_phases(at(ms), &[fact(7, phase, msg)], None, false)
+        };
+        step(&mut r, 0, Some(Phase::Working), None);
+        step(&mut r, 1_000, Some(Phase::Blocked), Some("first"));
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        step(&mut r, 2_000, Some(Phase::Working), None);
+        let deadline = step(&mut r, 3_000, Some(Phase::Blocked), Some("second"));
+        assert_eq!(deadline, Some(at(11_000)));
+        step(&mut r, 10_999, Some(Phase::Blocked), Some("second"));
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        step(&mut r, 11_000, Some(Phase::Blocked), Some("second"));
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        assert_eq!(sent(&r)[1].reason, twenty2nd_notify::Reason::Blocked);
+        assert_eq!(sent(&r)[1].body, "second");
+        // Held again, then the report goes Idle: nothing is announced late.
+        step(&mut r, 12_000, Some(Phase::Working), None);
+        let held = step(&mut r, 13_000, Some(Phase::Blocked), Some("third"));
+        assert_eq!(held, Some(at(21_000)));
+        assert_eq!(step(&mut r, 14_000, None, None), None);
+        step(&mut r, 25_000, None, None);
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+    }
+
+    /// G10 fix round 1 (review I1): the detector does not know the agent (`agent: None`, every
+    /// `tick` touches the track with no kind) and only the report names it: the held phase
+    /// still posts when the debounce ends, under the report's kind.
+    #[test]
+    fn held_phase_posts_when_only_the_report_names_the_agent() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut unknown = facts(AgentState::NoAgent, false);
+        unknown[0].status.agent = None;
+        let step = |r: &mut Rig, ms: u64, phase: Option<Phase>| {
+            r.glue.tick(at(ms), &unknown, None, None, false);
+            r.glue
+                .tick_phases(at(ms), &[fact(7, phase, Some("why"))], None, false)
+        };
+        step(&mut r, 0, Some(Phase::Working));
+        step(&mut r, 1_000, Some(Phase::Blocked));
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        step(&mut r, 2_000, Some(Phase::Working));
+        assert_eq!(step(&mut r, 3_000, Some(Phase::Blocked)), Some(at(11_000)));
+        step(&mut r, 11_000, Some(Phase::Blocked));
+        assert_eq!(wait_sent(&r.notifier, 2), 2);
+        let n = &sent(&r)[1];
+        assert_eq!(n.reason, twenty2nd_notify::Reason::Blocked);
+        assert_eq!(n.title, "Claude needs input");
+    }
+
+    /// G10 fix round 1 (review M3): a session that stops reporting while a phase is held
+    /// (its fact goes) drops what is held.
+    #[test]
+    fn held_phase_goes_when_the_session_stops_reporting() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let run = facts(AgentState::Running, false);
+        let step = |r: &mut Rig, ms: u64, f: &[PhaseFact]| {
+            r.glue.tick(at(ms), &run, None, None, false);
+            r.glue.tick_phases(at(ms), f, None, false)
+        };
+        step(&mut r, 0, &[fact(7, Some(Phase::Working), None)]);
+        step(&mut r, 1_000, &[fact(7, Some(Phase::Blocked), None)]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        step(&mut r, 2_000, &[fact(7, Some(Phase::Working), None)]);
+        let held = step(&mut r, 3_000, &[fact(7, Some(Phase::Blocked), None)]);
+        assert_eq!(held, Some(at(11_000)));
+        assert_eq!(step(&mut r, 4_000, &[]), None);
+        step(&mut r, 20_000, &[]);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+    }
+
     /// N1 note: a reported Done and the detector's Done (agent exit after a long run) must not
     /// both notify, however far apart they are.
     #[test]
@@ -2049,6 +2195,85 @@ mod tests {
             r.glue
                 .tick(at, &facts(AgentState::Waiting, false), None, None, false),
             None
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+    }
+
+    /// E2 Mute Tab: the silenced sessions (a muted tab's panes) get no banner, no sound and
+    /// no unread mark, from a phase, a notice, the detector or the bell; the others do.
+    #[test]
+    fn silenced_sessions_get_no_banner_sound_or_unread() {
+        use twenty2nd_notify::Reason as R;
+        let muted: HashSet<SessionId> = [7].into_iter().collect();
+        let mut r = osc_rig();
+        r.glue.update_config(|c| {
+            c.matrix.blocked.sound = true;
+            c.matrix.error.sound = true;
+        });
+        r.glue.set_silenced(&muted);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let step = |r: &mut Rig, s: u64, a: Phase, b: Phase| {
+            let f = [
+                fact(7, Some(a), Some("why")),
+                fact(8, Some(b), Some("boom")),
+            ];
+            r.glue.tick_phases(at(s), &f, None, false);
+        };
+        step(&mut r, 0, Phase::Working, Phase::Working);
+        step(&mut r, 1, Phase::Blocked, Phase::Working);
+        notice_at(&mut r, at(2), 7);
+        step(&mut r, 3, Phase::Error, Phase::Working);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty(), "{:?}", sent_reasons(&r));
+        assert!(r.glue.take_sounds().is_empty());
+        assert!(!r.glue.has_unread("/r/x"));
+        // The other session is told, with its sound.
+        step(&mut r, 4, Phase::Error, Phase::Error);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+        assert_eq!(sent_reasons(&r), [(8, R::Error)]);
+        assert_eq!(r.glue.take_sounds(), [Phase::Error]);
+        // The detector and the bell (no program reports: the policy as egui runs it).
+        let mut r = rig();
+        r.glue.set_silenced(&muted);
+        run_then_wait(&mut r, None, false);
+        let at = Instant::now() + Duration::from_secs(10);
+        r.glue
+            .tick(at, &facts(AgentState::Waiting, true), None, None, false);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sent(&r).is_empty());
+        assert!(!r.glue.has_unread("/r/x"));
+        // Unmuted: the next WAIT is told as usual.
+        r.glue.set_silenced(&HashSet::new());
+        run_then_wait(&mut r, None, false);
+        assert_eq!(wait_sent(&r.notifier, 1), 1);
+    }
+
+    /// E2 M3: a Blocked seen while muted and watched is not owed: unmuted, focus leaving
+    /// does not bring a late banner for it.
+    #[test]
+    fn unmute_owes_nothing_seen_while_muted() {
+        let mut r = phase_rig();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let muted: HashSet<SessionId> = [7].into_iter().collect();
+        r.glue.set_silenced(&muted);
+        r.glue
+            .tick_phases(at(0), &[fact(7, Some(Phase::Working), None)], Some(7), true);
+        r.glue.tick_phases(
+            at(1),
+            &[fact(7, Some(Phase::Blocked), Some("why"))],
+            Some(7),
+            true,
+        );
+        r.glue.set_silenced(&HashSet::new());
+        // Focus leaves while it is still Blocked.
+        r.glue.tick_phases(
+            at(2),
+            &[fact(7, Some(Phase::Blocked), Some("why"))],
+            None,
+            true,
         );
         std::thread::sleep(Duration::from_millis(200));
         assert!(sent(&r).is_empty());

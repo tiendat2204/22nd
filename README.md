@@ -38,6 +38,7 @@ The macOS build (gpui) also has:
 - **Undo Close (⇧⌘T).** A closed pane or tab keeps running for 30 s (Settings → Interface → Undo close) and comes back in its place with the same session.
 - **Layout rebuild.** After the daemon restarts or the Mac reboots, groups, tabs and splits come back with a fresh shell in each pane's last directory. Agents need restarting.
 - **Palette, prompt jumps, back / forward.** The launcher also changes settings ("Toggle status on tabs") and lists the tabs that need you first. ⌘↑ / ⌘↓ jump between shell prompts (zsh only). ⌥⌘[ / ⌥⌘] go back and forward through the panes you focused.
+- **Quick Terminal.** A global hotkey shows a shell in your home folder at the top of the screen under the mouse (full width, 40 % of the height) over any app, and hides it again; it also hides when you click elsewhere, and the shell keeps running while hidden. Off by default: set `` "quick_terminal_hotkey": "ctrl-`" `` in `settings.json` (with 22nd closed), or use "Show or hide Quick Terminal" in the launcher. The quick shell is in no tab, the sidebar, Activity or the Dock badge.
 
 | | |
 |---|---|

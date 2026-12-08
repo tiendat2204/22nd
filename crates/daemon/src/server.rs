@@ -21,6 +21,9 @@ use crate::registry::Registry;
 
 /// How often exits, titles and agent status are polled, and idleness is checked.
 pub const TICK: Duration = Duration::from_millis(250);
+/// How often the sessions' listening ports are looked up (the ports chip), only while a
+/// client is connected.
+pub const PORTS_POLL: Duration = Duration::from_secs(2);
 /// After removing the socket for an idle exit, wait this long for connections that were
 /// already being accepted before deciding to exit.
 const IDLE_RECHECK: Duration = Duration::from_millis(300);
@@ -231,11 +234,18 @@ fn serve(
     };
     start(listener)?;
 
-    // This thread is the ticker: exit, title and agent-status polling, and idle exit.
+    // This thread is the ticker: exit, title and agent-status polling, listening ports, and
+    // idle exit.
     let mut idle_since: Option<Instant> = None;
+    let mut ports_due = Instant::now();
     loop {
         std::thread::sleep(TICK);
         survive("tick", || registry.tick());
+        // Nobody to show them to without a client: no lookups (the idle CPU budget).
+        if clients.load(Ordering::SeqCst) > 0 && Instant::now() >= ports_due {
+            ports_due = Instant::now() + PORTS_POLL;
+            survive("ports", || registry.poll_ports());
+        }
         let idle = clients.load(Ordering::SeqCst) == 0 && registry.is_empty();
         if !idle {
             idle_since = None;

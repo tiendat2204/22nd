@@ -7,6 +7,7 @@
 //! Drawing is each frontend's business; [`Launcher::key`] only reports [`Outcome`]s.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use twenty2nd_accounts::{Selection, Tool};
 use twenty2nd_design::icons::Icon;
@@ -15,6 +16,7 @@ use twenty2nd_design::status::AgentState;
 use crate::accounts::view::{picker_rows, selected_label, ToolState};
 use crate::commands::{hint, Command, Platform, LISTED};
 use crate::geom::Rect;
+use crate::keybindings::Keymap;
 use crate::prefs::actions::SettingAction;
 use crate::workspace::panes::PaneId;
 
@@ -25,6 +27,9 @@ pub const PER_SECTION: usize = 6;
 /// Quick-open rows rank a little under an open tab or worktree of the same name, so typing
 /// `claude` jumps to the open Claude tab rather than starting another.
 pub const QUICK_PENALTY: i32 = 4;
+/// Theme rows (G7) rank a little under the other settings of the same score, so a one-word
+/// `light` / `dark` picks "Colour scheme: …" even against an imported theme named "Light…".
+pub const THEME_PENALTY: i32 = 2;
 
 /// What a quick-open row starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +59,34 @@ pub enum Pick {
     Target(Target),
     /// Run `tool` with exactly this account.
     Account(Tool, Selection),
+}
+
+/// What Enter does with a prompt's text (G6). Tabs and panes are named by pane ids (unique
+/// across worktrees, never reused); one that is gone by then is left alone.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Confirm {
+    /// Label the tab holding any of `panes` (every pane it had when the prompt opened, so a
+    /// pane closing meanwhile does not lose the tab).
+    RenameTab {
+        worktree: PathBuf,
+        panes: Vec<PaneId>,
+    },
+    /// Label pane `pane`.
+    RenamePane { worktree: PathBuf, pane: PaneId },
+}
+
+/// The launcher as a one-line text prompt (G6, Rex's `rex.ui.input`): the search field becomes
+/// a text field prefilled with `value`, `placeholder` shows while it is empty, Enter answers
+/// with its text (empty included) and Esc cancels. No rows are listed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prompt {
+    /// The caption over the field ("Rename tab").
+    pub title: String,
+    /// The text the field starts with (the current label).
+    pub value: String,
+    /// What shows while the field is empty (what an empty answer leaves: the automatic title).
+    pub placeholder: String,
+    pub confirm: Confirm,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +129,9 @@ pub struct Entry {
     pub hint: String,
     /// A tab with an agent: its state badge.
     pub state: Option<AgentState>,
+    /// Searched as the label is, never shown (empty: none): a renamed tab's session name
+    /// (G6), so `claude` still finds the Claude tab named "auth".
+    pub alias: String,
 }
 
 /// What the launcher searches, rebuilt by the view while it is open.
@@ -216,14 +252,24 @@ pub fn command_entries() -> Vec<Entry> {
 
 /// The commands of `list` (labels as given) as launcher entries.
 pub fn command_entries_of(list: &[(Command, &str)]) -> Vec<Entry> {
+    command_entries_with(list, None)
+}
+
+/// [`command_entries_of`] with each hint from `keymap` (F4: the effective chord), or from the
+/// fixed table without one.
+pub fn command_entries_with(list: &[(Command, &str)], keymap: Option<&Keymap>) -> Vec<Entry> {
     list.iter()
         .map(|&(c, label)| Entry {
             target: Target::Command(c),
             icon: command_icon(c),
             label: label.to_owned(),
             detail: String::new(),
-            hint: hint(Platform::CURRENT, c).to_owned(),
+            hint: match keymap {
+                Some(k) => k.hint(Platform::CURRENT, c),
+                None => hint(Platform::CURRENT, c).to_owned(),
+            },
             state: None,
+            alias: String::new(),
         })
         .collect()
 }
@@ -237,6 +283,7 @@ pub fn quick_entries(input: &Input) -> Vec<Entry> {
         detail: "new shell".to_owned(),
         hint: String::new(),
         state: None,
+        alias: String::new(),
     }];
     for state in input.tools.iter().filter(|s| s.installed) {
         let (label, hint) = match state.tool {
@@ -250,6 +297,7 @@ pub fn quick_entries(input: &Input) -> Vec<Entry> {
             detail: selected_label(state),
             hint: hint.to_owned(),
             state: None,
+            alias: String::new(),
         });
     }
     out
@@ -265,6 +313,11 @@ pub struct RowsOptions {
     /// Tabs that need the owner come first: an empty query lists them under QUICK OPEN, and a
     /// query breaks score ties by status (Wait, Error, Done, the rest).
     pub status_first: bool,
+    /// F4: the effective shortcuts the COMMANDS hints show (`None`: the fixed table).
+    pub keymap: Option<Arc<Keymap>>,
+    /// Commands shown under another label than their list's (the state of a toggle:
+    /// "Unmute tab" while the focused tab is muted).
+    pub relabel: Vec<(Command, &'static str)>,
 }
 
 impl Default for RowsOptions {
@@ -274,6 +327,8 @@ impl Default for RowsOptions {
             commands: LISTED,
             settings: Vec::new(),
             status_first: false,
+            keymap: None,
+            relabel: Vec::new(),
         }
     }
 }
@@ -341,7 +396,13 @@ pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
         let mut hits: Vec<Row> = entries
             .into_iter()
             .filter_map(|e| {
-                let score = score_entry(query, &e.label, &e.detail)? - penalty;
+                let theme = matches!(e.target, Target::Setting(SettingAction::Theme { .. }));
+                let by_alias = (!e.alias.is_empty())
+                    .then(|| score_entry(query, &e.alias, &e.detail))
+                    .flatten();
+                let score = score_entry(query, &e.label, &e.detail).max(by_alias)?
+                    - penalty
+                    - if theme { THEME_PENALTY } else { 0 };
                 Some(Row {
                     section: s,
                     tool: tool_of(&e),
@@ -356,7 +417,17 @@ pub fn rows_with(query: &str, input: &Input, o: &RowsOptions) -> Vec<Row> {
     section(Section::QuickOpen, quick_entries(input), QUICK_PENALTY);
     section(Section::Tabs, input.tabs.clone(), 0);
     section(Section::Worktrees, input.worktrees.clone(), 0);
-    section(Section::Commands, command_entries_of(o.commands), 0);
+    let mut commands = command_entries_with(o.commands, o.keymap.as_deref());
+    for e in &mut commands {
+        if let Some(&(_, label)) = o
+            .relabel
+            .iter()
+            .find(|(c, _)| e.target == Target::Command(*c))
+        {
+            e.label = label.to_owned();
+        }
+    }
+    section(Section::Commands, commands, 0);
     section(Section::Settings, o.settings.clone(), 0);
     out
 }
@@ -399,7 +470,10 @@ pub enum LauncherKey {
 
 /// The launcher's state while open.
 pub struct Launcher {
+    /// The search query, or a prompt's text.
     query: String,
+    /// Open as a text prompt (G6) instead of the search launcher.
+    prompt: Option<Prompt>,
     sel: usize,
     sub: Option<Sub>,
     /// The `+` it hangs under (a press on it is the button's own toggle, not "outside").
@@ -417,6 +491,7 @@ impl Launcher {
     pub fn new(anchor: Rect) -> Self {
         Launcher {
             query: String::new(),
+            prompt: None,
             sel: 0,
             sub: None,
             anchor,
@@ -425,6 +500,26 @@ impl Launcher {
             popup: Rect::NOTHING,
             sub_rect: Rect::NOTHING,
         }
+    }
+
+    /// The launcher as a text prompt (G6), its text prefilled with `prompt.value`.
+    pub fn with_prompt(anchor: Rect, prompt: Prompt) -> Self {
+        let mut l = Launcher::new(anchor);
+        l.query.clone_from(&prompt.value);
+        l.ranked_for.clone_from(&prompt.value);
+        l.prompt = Some(prompt);
+        l
+    }
+
+    /// The prompt it shows, when open as one.
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref()
+    }
+
+    /// What Enter answers in a prompt: its confirm and the text as typed (`None`: no prompt).
+    pub fn answer(&self) -> Option<(Confirm, String)> {
+        let p = self.prompt.as_ref()?;
+        Some((p.confirm.clone(), self.query.clone()))
     }
 
     pub fn query(&self) -> &str {
@@ -561,6 +656,10 @@ impl Launcher {
                 (at + len - 1) % len
             }
         };
+        if self.prompt.is_some() {
+            // A prompt is one text field: only Esc (cancel) is the launcher's.
+            return (k == LauncherKey::Escape).then_some(Outcome::Close);
+        }
         match k {
             LauncherKey::Escape => return Some(Outcome::Close),
             LauncherKey::Tab => {}
@@ -658,6 +757,7 @@ mod tests {
             detail: detail.to_owned(),
             hint: String::new(),
             state: None,
+            alias: String::new(),
         }
     }
 
@@ -979,6 +1079,7 @@ mod tests {
     fn tab(pane: u64, label: &str, state: Option<AgentState>) -> Entry {
         Entry {
             state,
+            alias: String::new(),
             ..entry(
                 Target::Tab {
                     worktree: "/r/app".into(),
@@ -1019,7 +1120,61 @@ mod tests {
             commands: crate::commands::PALETTE,
             settings: crate::prefs::actions::setting_entries(&Default::default()),
             status_first: true,
+            keymap: None,
+            relabel: Vec::new(),
         }
+    }
+
+    /// F4: the palette shows each command's effective chord; without a keymap, the table's.
+    #[test]
+    fn palette_hints_follow_the_keymap() {
+        let km = Keymap::from_json(
+            r#"[{ "command": "split_right", "keys": "cmd-shift-y" },
+                { "command": "toggle_sidebar", "keys": null }]"#,
+        );
+        let hint_of = |o: &RowsOptions, label: &str| {
+            rows_with(label, &Input::default(), o)
+                .into_iter()
+                .find(|r| r.entry.label == label)
+                .map(|r| r.entry.hint)
+                .unwrap()
+        };
+        let with = RowsOptions {
+            keymap: Some(Arc::new(km)),
+            ..palette()
+        };
+        let p = Platform::CURRENT;
+        let (right, sidebar) = (Command::SplitRight, Command::ToggleSidebar);
+        // The keymap is the macOS table: a changed chord reads as macOS shows it.
+        assert_eq!(hint_of(&with, "Split pane right"), "⇧⌘Y");
+        assert_eq!(hint_of(&with, "Show or hide sidebar"), "");
+        assert_eq!(
+            hint_of(&with, "Split pane down"),
+            hint(p, Command::SplitDown)
+        );
+        assert_eq!(hint_of(&palette(), "Split pane right"), hint(p, right));
+        assert_eq!(
+            hint_of(&palette(), "Show or hide sidebar"),
+            hint(p, sidebar)
+        );
+        assert_eq!(hint_of(&with, "Reload keybindings"), "");
+    }
+
+    /// E2: a toggle's palette row can say its state (found under the new label).
+    #[test]
+    fn relabel_replaces_a_commands_label() {
+        let mute = |r: &[Row]| -> Vec<String> {
+            r.iter()
+                .filter(|r| r.entry.target == Target::Command(Command::MuteTab))
+                .map(|r| r.entry.label.clone())
+                .collect()
+        };
+        assert_eq!(mute(&rows_with("mute", &input(), &palette())), ["Mute tab"]);
+        let o = RowsOptions {
+            relabel: vec![(Command::MuteTab, crate::commands::UNMUTE_TAB)],
+            ..palette()
+        };
+        assert_eq!(mute(&rows_with("unmute", &input(), &o)), ["Unmute tab"]);
     }
 
     #[test]
@@ -1122,5 +1277,56 @@ mod tests {
         // Toggle rows are found by the setting's name.
         let r = rows_with("status on tabs", &input(), &palette());
         assert!(r.iter().any(|r| r.entry.label == "Toggle status on tabs"));
+    }
+
+    fn rename_prompt() -> Prompt {
+        Prompt {
+            title: "Rename tab".into(),
+            value: "auth".into(),
+            placeholder: "zsh".into(),
+            confirm: Confirm::RenameTab {
+                worktree: "/r/app".into(),
+                panes: vec![PaneId(1)],
+            },
+        }
+    }
+
+    /// G6: a prompt is one text field: prefilled, no rows, Enter answers with the text, Esc
+    /// closes, the list keys do nothing.
+    #[test]
+    fn prompt_mode_answers_with_the_text() {
+        let mut l = Launcher::with_prompt(Rect::NOTHING, rename_prompt());
+        assert_eq!(l.query(), "auth", "prefilled");
+        assert_eq!(l.prompt(), Some(&rename_prompt()));
+        assert_eq!(
+            l.answer(),
+            Some((rename_prompt().confirm, "auth".to_owned()))
+        );
+        l.set_query("tests");
+        assert_eq!(l.answer().unwrap().1, "tests");
+        l.set_query("");
+        assert_eq!(
+            l.answer().unwrap().1,
+            "",
+            "an empty answer is an answer (it clears)"
+        );
+        for k in [
+            LauncherKey::Up,
+            LauncherKey::Down,
+            LauncherKey::Tab,
+            LauncherKey::Left,
+            LauncherKey::Right,
+        ] {
+            assert_eq!(l.key(k, true, &[], &Input::default()), None, "{k:?}");
+            assert!(!l.submenu_open());
+        }
+        assert_eq!(
+            l.key(LauncherKey::Escape, true, &[], &Input::default()),
+            Some(Outcome::Close)
+        );
+        // The search launcher is no prompt and has no answer.
+        let l = Launcher::new(Rect::NOTHING);
+        assert_eq!(l.prompt(), None);
+        assert_eq!(l.answer(), None);
     }
 }

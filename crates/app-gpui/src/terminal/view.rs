@@ -13,32 +13,73 @@
 //!
 //! Input (G3): key presses ([`super::input::key_events`]), the input handler's text and
 //! composition ([`super::ime`]), the clipboard actions and the wheel become core
-//! `InputEvent`s; each batch goes through core's `translate` and its bytes to `backend.write`.
-//! Only the caller's focused pane types; the wheel scrolls any hovered pane. A composition ends
+//! `InputEvent`s; each batch goes through core's `translate_with` (G1: with the state's
+//! text-editing keys) and its bytes to `backend.write`. Only the caller's focused pane types;
+//! the wheel scrolls any hovered pane. A composition ends
 //! (committed where it was typed) on blur, on window deactivation, when the pane loses the
 //! caller's focus, before a key that types, before a paste and on a mouse press: gpui cannot
 //! tell macOS to discard it, so the model commits rather than leave it open.
+//!
+//! Copy mode (F3, ⇧⌘X): while `TerminalState::copy` is on, every key press goes to core's
+//! `CopyMode` and none reaches the session (⌘ chords stay the app's; ⌘V pastes nothing; the
+//! element registers no input handler, so no text or composition arrives either). Each frame
+//! feeds it the screen with the rows-scrolled count read on both sides of it; its cursor is
+//! drawn as a block and its selection through the mouse selection's overlay. A press in the
+//! pane, the pane losing the focus, a resize or the session ending leaves it; `/` and `?`
+//! leave it for the find bar. The owner hears `CopyMode` and redraws the pane header's mark.
+//! A yank that could not read every line under its selection copies nothing: the owner hears
+//! `CopyCancelled` and warns. A frame skipped (the count moved while the screen was read)
+//! still gives copy mode the clock, so a yank's wait runs out under any output.
+//!
+//! Files or folders dropped from Finder (E4, Rex's Insert File) type their backslash-escaped
+//! paths (core's `dropped_paths_text`) into the pane under the pointer as one paste, and that
+//! pane takes the keys as on a click; the owner hears `Dropped`. Only gpui's `ExternalPaths`
+//! drops land here: a tab drag is a `DraggedTab`, which the shell's root takes.
+//!
+//! ⌘V (G2) goes through core's `paste_plan`: files copied in Finder type their escaped paths
+//! as a drop does (gpui gives them before the pasteboard string, which is only their names);
+//! an image alone (a screenshot copied with ⌃⇧⌘4) is saved under `$TMPDIR/22nd-paste` and its
+//! path typed; anything else pastes its text. A refused name or image: the owner hears
+//! `PasteRefused` and warns.
+//!
+//! Links (G3, Rex's clickable links; core's `links`): while ⌘ is held over an `http(s)://`,
+//! `file://` or `mailto:` link in the grid, the frame underlines it and the element shows the
+//! pointing-hand cursor over its cells. ⌘-click opens it (`cx.open_url`) for web links; a
+//! `file` or `mailto` link follows `links_open_apps`: Always opens, Ask has the owner show the
+//! dialog band (`AskOpenLink`), Never has it warn (`LinkRefused`). A ⌘-click on a link takes
+//! the keys like any press but starts no selection and sends nothing to the session; a plain
+//! click, or a ⌘-click off a link, selects as before. 22nd never reports the mouse to the
+//! program (no mouse-reporting modes in `Screen`), so a program's mouse mode changes nothing.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use std::ops::Range;
 
 use gpui::{
-    point, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, Styled as _, Subscription, Task,
-    UTF16Selection, Window,
+    point, px, size, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, HoverListenerMode,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollDelta,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Subscription, Task, UTF16Selection,
+    Window,
 };
 use twenty2nd_client::Backend;
 use twenty2nd_core::commands::Platform;
 use twenty2nd_core::geom::{vec2, Pos2};
 use twenty2nd_core::input::{ImeEvent, InputEvent, WheelUnit};
 use twenty2nd_core::terminal::colors::{match_tint, Dim, TermLook};
+use twenty2nd_core::terminal::copy_mode::{
+    Cancelled, CopyFrame, CopyKey, CopyMode, CopyOut, ViewScroll,
+};
 use twenty2nd_core::terminal::find::{spans, FindBar};
-use twenty2nd_core::terminal::input::translate;
-use twenty2nd_core::terminal::selection::{Anchored, Point};
+use twenty2nd_core::terminal::input::{dropped_paths_text, translate, translate_with};
+use twenty2nd_core::terminal::links::{link_at, open_decision, Link, LinkOpen};
+use twenty2nd_core::terminal::paste::{
+    paste_dir, paste_plan, resolve_paste, ClipEntry, PastePlan, PasteRefusal,
+};
+use twenty2nd_core::terminal::selection::{row_span, Anchored, Point, Unit};
 use twenty2nd_core::terminal::{blink_visible, cell_at, exit_message, grid_size, TerminalState};
 use twenty2nd_core::waker::Waker;
 use twenty2nd_design::theme::t;
@@ -50,14 +91,26 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::element::TerminalElement;
 use super::ime::{strip_c0, ImeModel};
-use super::input::{key_events, modifiers};
+use super::input::{copy_key, key_events, modifiers};
 use super::metrics::{measure_cell, CellMetrics};
-use super::paint::{plan_cursor, plan_rows, CursorPaint, RowPaint};
+use super::paint::{plan_copy_cursor, plan_cursor, plan_rows, CursorPaint, RowPaint};
 use crate::color::hsla;
 use crate::find_bar::{self, BarLook, FindField, FindInputs};
 use crate::keymap::{Copy, CopySelection, Find, FindNext, FindPrev, Paste, Quit, TERMINAL};
 use crate::kit::text_field::{FieldEvent, NavKey, TextField};
 use crate::waker::waker_for;
+
+/// gpui's clipboard entry as core's (G2's `paste_plan`).
+fn clip_entry(entry: ClipboardEntry) -> ClipEntry {
+    match entry {
+        ClipboardEntry::String(s) => ClipEntry::Text(s.into_text()),
+        ClipboardEntry::ExternalPaths(p) => ClipEntry::Paths(p.paths().to_vec()),
+        ClipboardEntry::Image(image) => ClipEntry::Image {
+            ext: image.format.extension(),
+            bytes: image.bytes,
+        },
+    }
+}
 
 /// Shown while the session has no screen yet (connecting, or it just vanished).
 pub const PLACEHOLDER: &str = "connecting…";
@@ -71,6 +124,8 @@ pub struct FrameInfo {
     pub exit: Option<String>,
     /// The cursor was drawn.
     pub cursor: bool,
+    /// Copy mode's cursor cell, when copy mode is on and its cursor is in view (F3).
+    pub copy_cursor: Option<Point>,
 }
 
 /// The colours a frame paints besides the cells'.
@@ -88,10 +143,27 @@ pub struct SceneColors {
 }
 
 /// What the view tells its owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     /// A mouse press in the pane (it took the keyboard focus; the owner focuses the pane).
     Pressed,
+    /// Files were dropped on the pane (E4): `typed` when their paths went in (after a
+    /// `Pressed`; the owner closes what an outside press closes), `skipped` names refused.
+    Dropped { typed: bool, skipped: usize },
+    /// Copy mode began or ended in this pane (F3): the owner redraws the header's mark.
+    CopyMode,
+    /// A copy-mode yank was cancelled (F3): the clipboard is untouched; the owner warns
+    /// (`copy_mode::cancel_notice`).
+    CopyCancelled(Cancelled),
+    /// ⌘V typed less than the clipboard held (G2): refused file names, or an image too large
+    /// or not saved. The owner warns (`PasteRefusal::notice`).
+    PasteRefused(PasteRefusal),
+    /// G3: ⌘-click on a `file://` or `mailto:` link with `links_open_apps` at Ask: the owner
+    /// asks in the dialog band (`core.ask_open_link`) and opens it when confirmed.
+    AskOpenLink(String),
+    /// G3: the same with `links_open_apps` at Never: nothing opened; the owner warns
+    /// (`links::REFUSED_NOTICE`).
+    LinkRefused,
 }
 
 /// One frame's plan, for the element to shape and paint.
@@ -116,6 +188,9 @@ pub struct GridScene {
     /// The exit line and where its row starts.
     pub exit: Option<(String, gpui::Point<Pixels>)>,
     pub colors: SceneColors,
+    /// G3: the cells of the link under the pointer while ⌘ is held, as (row, start, end)
+    /// column ranges (end exclusive): the element shows the pointing hand over them.
+    pub link: Vec<(u16, u16, u16)>,
 }
 
 pub use crate::shared_core::SharedCore;
@@ -172,8 +247,9 @@ pub struct TerminalView {
     blur: Option<Subscription>,
     /// The input method's composition (the preedit core draws is `state.preedit`).
     ime: ImeModel,
-    /// The cell a left press started on, while the button is down.
-    press: Option<Point>,
+    /// The cell a left press started on, while the button is down, and the unit a double- or
+    /// triple-click selects (G4; `None` for a single click).
+    press: Option<(Point, Option<Unit>)>,
     /// The pane, last frame (window coordinates): what "hovered" means for the wheel.
     bounds: Option<Bounds<Pixels>>,
     /// The cursor cell, last frame (where the candidate window goes).
@@ -183,6 +259,17 @@ pub struct TerminalView {
     find_ui: Option<FindField>,
     find_in: FindInputs,
     find_timer: Option<Task<()>>,
+    /// F3: wakes copy mode while a yank waits for rows to scroll into view.
+    copy_timer: Option<Task<()>>,
+    /// G2: where a pasted image is saved (`paste_dir()`; tests set a temp dir).
+    paste_dir: PathBuf,
+    /// The pointer is over the pane (gpui's hover, so a band or popover over it counts as
+    /// off it).
+    hovered: bool,
+    /// G3: the link under the pointer while ⌘ is held, as the last frame drew it.
+    link: Option<Link>,
+    /// G3: the last press was a ⌘-click on a link (its double-click opens nothing more).
+    link_opened: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -249,7 +336,26 @@ impl TerminalView {
             find_ui: None,
             find_in: FindInputs::default(),
             find_timer: None,
+            copy_timer: None,
+            paste_dir: paste_dir(),
+            hovered: false,
+            link: None,
+            link_opened: false,
         }
+    }
+
+    /// Save pasted images in `dir` instead of `$TMPDIR/22nd-paste` (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_paste_dir(&mut self, dir: PathBuf) {
+        self.paste_dir = dir;
+    }
+
+    /// The session can take a paste: it has a screen, the pane has been laid out, and the
+    /// process has not ended.
+    fn takes_input(&self) -> bool {
+        self.backend.screen(self.id).is_some()
+            && self.cell().is_some()
+            && !self.backend.info(self.id).is_some_and(|i| i.exit.is_some())
     }
 
     /// The input method's model (the open composition, if any).
@@ -325,6 +431,7 @@ impl TerminalView {
         if self.focused != focused {
             if !focused {
                 self.end_composition(cx);
+                self.leave_copy_mode(cx);
             }
             self.focused = focused;
             self.sync_blink(cx);
@@ -518,6 +625,12 @@ impl TerminalView {
         let size = grid_size(inner, vec2(cell.w, cell.h));
         self.resize_to(st, size);
 
+        let copying = st.copy.is_some();
+        let counted = if copying {
+            self.backend.scrolled_rows(id)
+        } else {
+            None
+        };
         let Some(screen) = self.backend.screen(id) else {
             self.cursor_cell = None;
             self.frame = FrameInfo {
@@ -533,6 +646,16 @@ impl TerminalView {
         if st.selection.as_mut().is_some_and(|s| !s.follow(&screen)) {
             st.selection = None;
         }
+        if copying {
+            self.copy_frame(st, &screen, counted, window, cx);
+        }
+        // G3: the link under the pointer, read against this frame's screen (output may have
+        // moved it since the pointer last moved).
+        self.link = self.link_under(
+            window.mouse_position(),
+            window.modifiers().platform,
+            &screen,
+        );
         // The pane's own fill (or the terminal background) is what default-background text sits
         // on; a level of 1.0 leaves the text as it is.
         let dim = (st.surface.is_some() || st.text_level < 1.0).then(|| Dim {
@@ -549,20 +672,41 @@ impl TerminalView {
             )
         });
         let find = spans.as_deref();
-        let rows = plan_rows(
+        let copy_cursor = st.copy.as_ref().and_then(CopyMode::cursor_point);
+        let selected = match &st.copy {
+            Some(copy) => copy.selection_points(),
+            None => st.selection.as_ref().and_then(Anchored::visible),
+        };
+        let mut rows = plan_rows(
             &screen,
             theme,
             &st.look,
             dim,
-            st.selection.as_ref(),
+            selected,
             find,
             &mut st.contrast,
         );
+        let mut link = Vec::new();
+        if let Some(l) = &self.link {
+            for row in l.start.1..=l.end.1 {
+                let Some(span) = row_span(l.start, l.end, row, screen.size.cols) else {
+                    continue;
+                };
+                if let Some(r) = rows.get_mut(row as usize) {
+                    r.underlines.push((span.start, span.end, theme.term_fg));
+                }
+                link.push((row, span.start, span.end));
+            }
+        }
         let composing = !st.preedit.is_empty();
         let active = self.focused && self.window_active;
         let blinking = st.look.blink && active;
         let visible = !composing && (!blinking || self.blink_phase_visible(st.blink_since, cx));
-        let cursor = plan_cursor(&screen, theme, st.look.cursor, active, visible);
+        let cursor = match (&st.copy, copy_cursor) {
+            (Some(_), Some(at)) => plan_copy_cursor(&screen, theme, at),
+            (Some(_), None) => None,
+            (None, _) => plan_cursor(&screen, theme, st.look.cursor, active, visible),
+        };
         self.cursor_cell = Some(screen.cursor);
         let at_cursor = point(
             origin.x + px(cell.w * f32::from(screen.cursor.0)),
@@ -577,6 +721,7 @@ impl TerminalView {
             placeholder: false,
             exit: exit.clone(),
             cursor: cursor.is_some(),
+            copy_cursor,
         };
         let exit_at = point(
             px(f32::from(bounds.origin.x) + pad),
@@ -591,6 +736,7 @@ impl TerminalView {
             preedit: composing.then(|| (st.preedit.clone(), at_cursor)),
             exit: exit.map(|e| (e, exit_at)),
             colors,
+            link,
         }))
     }
 
@@ -635,6 +781,9 @@ impl TerminalView {
         if st.find.is_some() && hovered {
             self.find_in.user_input = true;
         }
+        if let Some(copy) = &mut st.copy {
+            copy.user_scrolled();
+        }
         st.scroll_acc += input.wheel_lines;
         let whole = st.scroll_acc.trunc();
         if whole != 0.0 {
@@ -655,7 +804,15 @@ impl TerminalView {
     }
 
     fn feed_with(&mut self, st: &mut TerminalState, events: &[InputEvent], cx: &mut Context<Self>) {
-        if !self.focused || events.is_empty() {
+        if self.focused {
+            self.send_with(st, events, cx);
+        }
+    }
+
+    /// `feed_with` without the focus check: for a drop, whose pane takes the keys only once the
+    /// shell has handled its `Pressed`.
+    fn send_with(&mut self, st: &mut TerminalState, events: &[InputEvent], cx: &mut Context<Self>) {
+        if events.is_empty() {
             return;
         }
         if st.find.is_some() {
@@ -665,8 +822,9 @@ impl TerminalView {
         let (Some(screen), Some(cell)) = (self.backend.screen(id), self.cell()) else {
             return;
         };
-        let input = translate(
+        let input = translate_with(
             st.platform,
+            &st.edit_keys,
             events,
             st.held,
             &screen,
@@ -681,12 +839,7 @@ impl TerminalView {
             st.preedit = preedit;
         }
         if input.copy {
-            if let Some(sel) = &st.selection {
-                let text = sel.text();
-                if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }
+            copy_selection(st, cx);
             // Windows Terminal dismisses the selection on copy (egui does the same there).
             if st.platform == Platform::Windows {
                 st.selection = None;
@@ -739,6 +892,21 @@ impl TerminalView {
             self.with_state(|_, st| st.held = held);
             return;
         }
+        if self.in_copy_mode() {
+            // F3: copy mode takes every key; ⌘ chords stay the app's.
+            let held = modifiers(&ev.keystroke.modifiers);
+            let key = copy_key(&ev.keystroke);
+            self.with_state(|this, st| {
+                st.held = held;
+                if let (true, Some(key)) = (this.focused, key) {
+                    this.copy_key_with(st, key, cx);
+                }
+            });
+            if !ev.keystroke.modifiers.platform {
+                cx.stop_propagation();
+            }
+            return;
+        }
         self.with_state(|this, st| this.key_down_with(st, ev, cx));
     }
 
@@ -751,8 +919,12 @@ impl TerminalView {
         let Some(screen) = self.backend.screen(self.id) else {
             return;
         };
-        let probe = translate(
+        // G1: the text-editing chords (⌘← ⌘→ ⌘⌫ ⌥← ⌥→) type here when free; a chord bound to
+        // a command never arrives (its action stops the key first). A mode that owns the keys
+        // (copy mode, F3) must take them above this point, before any `translate_with`.
+        let probe = translate_with(
             st.platform,
+            &st.edit_keys,
             &events,
             st.held,
             &screen,
@@ -779,16 +951,23 @@ impl TerminalView {
     fn on_modifiers_changed(
         &mut self,
         ev: &ModifiersChangedEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         let held = modifiers(&ev.modifiers);
         self.with_state(|_, st| st.held = held);
+        // G3: pressing or releasing ⌘ over a link shows or hides its underline.
+        self.refresh_link(window.mouse_position(), ev.modifiers.platform, cx);
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.focused {
             cx.propagate();
+            return;
+        }
+        if self.in_copy_mode() {
+            // ⌘C in copy mode yanks, as `y`.
+            self.with_state(|this, st| this.copy_key_with(st, CopyKey::Char('y'), cx));
             return;
         }
         self.feed(&[InputEvent::Copy], cx);
@@ -803,11 +982,30 @@ impl TerminalView {
             cx.propagate();
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+        if self.in_copy_mode() {
+            // Nothing reaches the session in copy mode.
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        let entries = item.into_entries().map(clip_entry).collect();
+        let Some(plan) = paste_plan(entries) else {
+            return;
+        };
+        // An image is saved only for a session that will receive its path (review M3).
+        if matches!(plan, PastePlan::Image { .. }) && !self.takes_input() {
+            return;
+        }
+        let out = resolve_paste(plan, &self.paste_dir, std::time::SystemTime::now());
+        if let Some(refused) = out.refused {
+            cx.emit(TerminalEvent::PasteRefused(refused));
+        }
+        if out.text.is_empty() {
+            return;
+        }
         let mut batch: Vec<InputEvent> = self.take_composition().into_iter().collect();
-        batch.push(InputEvent::Paste(text));
+        batch.push(InputEvent::Paste(out.text));
         self.feed(&batch, cx);
     }
 
@@ -822,10 +1020,139 @@ impl TerminalView {
         ))
     }
 
-    /// A left press takes the keyboard (the owner focuses the pane on `Pressed`), ends a
-    /// composition and the selection; a drag from it selects (egui's press-drag-release).
+    /// G3: the viewport cell under `pos` (window coordinates), only inside the grid (no
+    /// clamping, so the padding is on no cell).
+    fn cell_exact(&self, pos: gpui::Point<Pixels>, screen: &Screen) -> Option<Point> {
+        let cell = self.cell()?;
+        if cell.w <= 0.0 || cell.h <= 0.0 {
+            return None;
+        }
+        let x = (f32::from(pos.x) - f32::from(self.origin.x)) / cell.w;
+        let y = (f32::from(pos.y) - f32::from(self.origin.y)) / cell.h;
+        let inside = x >= 0.0
+            && y >= 0.0
+            && x < f32::from(screen.size.cols)
+            && y < f32::from(screen.size.rows);
+        inside.then_some((x as u16, y as u16))
+    }
+
+    /// G3: the link under `pos` while ⌘ (`cmd`) is held and the pointer is over the pane;
+    /// none during a drag.
+    fn link_under(&self, pos: gpui::Point<Pixels>, cmd: bool, screen: &Screen) -> Option<Link> {
+        if !cmd || !self.hovered || self.press.is_some() {
+            return None;
+        }
+        link_at(screen, self.cell_exact(pos, screen)?)
+    }
+
+    /// G3: redraw when the link under the pointer changed (it appears, goes, or is another).
+    /// Without ⌘, off the pane or during a drag nothing is looked up: no screen is fetched
+    /// (review M5: this runs on every pointer move over every pane). The shell calls it on
+    /// every modifiers change too, since a key event reaches only the focused pane.
+    pub fn refresh_link(&mut self, pos: gpui::Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
+        let link = if !cmd || !self.hovered || self.press.is_some() {
+            None
+        } else {
+            self.backend
+                .screen(self.id)
+                .and_then(|s| self.link_under(pos, cmd, &s))
+        };
+        if link != self.link {
+            self.link = link;
+            cx.notify();
+        }
+    }
+
+    /// The pointer moved over the pane (G3: the ⌘ underline follows it).
+    fn on_pointer_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_link(ev.position, ev.modifiers.platform, cx);
+    }
+
+    /// The pointer entered or left the pane (G3: leaving drops the underline).
+    fn on_pane_hover(&mut self, hovered: &bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovered = *hovered;
+        self.refresh_link(window.mouse_position(), window.modifiers().platform, cx);
+    }
+
+    /// G3: the link a ⌘-click on cell `at` opens: the underlined one when it covers `at`
+    /// (what the user saw, even if output moved since the frame; review M2), none when
+    /// another link is underlined, else a fresh lookup on `screen`.
+    fn link_to_click(&self, screen: &Screen, at: Point) -> Option<Link> {
+        match &self.link {
+            Some(l) => l.contains(at).then(|| l.clone()),
+            None => link_at(screen, at),
+        }
+    }
+
+    /// G3: open `url` as `links_open_apps` says: web links at once; a `file` or `mailto` link
+    /// at once (Always), after the owner's band (Ask), or not at all (Never).
+    fn open_link(&mut self, url: String, cx: &mut Context<Self>) {
+        let policy = self.read_state(|s| s.links_open_apps);
+        match open_decision(&url, policy) {
+            LinkOpen::Open => cx.open_url(&url),
+            LinkOpen::Ask => cx.emit(TerminalEvent::AskOpenLink(url)),
+            LinkOpen::Refuse => cx.emit(TerminalEvent::LinkRefused),
+        }
+    }
+
+    /// G3: `links_open_apps` for a view with its own state (the shell sets it from the
+    /// settings).
+    pub fn set_links_open_apps(&mut self, policy: twenty2nd_core::prefs::settings::LinksOpenApps) {
+        self.with_state(|_, st| st.links_open_apps = policy);
+    }
+
+    /// G3: the link the last frame underlined (tests).
+    pub fn hovered_link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+
+    /// A left press takes the keyboard, ends a composition and the selection; a drag from it
+    /// selects (egui's press-drag-release). G4: a double-click selects the word under the
+    /// pointer and a triple-click its line, and a drag from either extends by words or lines;
+    /// Copy on selection copies it on release (`on_mouse_up`).
+    ///
+    /// G3: ⌘-click on a link takes the keys too, but selects nothing and opens the link
+    /// ([`Self::open_link`]; the first click of a multi-click only).
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let screen = self.backend.screen(self.id);
+        let link = screen
+            .as_ref()
+            .filter(|_| ev.modifiers.platform)
+            .and_then(|s| self.link_to_click(s, self.cell_exact(ev.position, s)?));
+        let opened_before = std::mem::take(&mut self.link_opened);
+        self.take_keys(window, cx);
+        if let Some(link) = link {
+            self.press = None;
+            // A second click on the link just opened (AppKit counts a ⌘ double-click) opens
+            // nothing more; a ⌘-click AppKit counts as a double-click after a plain click
+            // still opens (review M4).
+            if ev.click_count <= 1 || !opened_before {
+                self.open_link(link.url, cx);
+            }
+            self.link_opened = true;
+            cx.notify();
+            return;
+        }
+        let unit = match ev.click_count {
+            2 => Some(Unit::Word),
+            n if n >= 3 => Some(Unit::Line),
+            _ => None,
+        };
+        let at = screen
+            .as_ref()
+            .and_then(|s| self.cell_under(ev.position, s));
+        self.press = at.map(|at| (at, unit));
+        if let (Some(screen), Some(at), Some(unit)) = (screen, at, unit) {
+            self.with_state(|_, st| st.selection = Anchored::by_unit(&screen, at, unit));
+        }
+        cx.notify();
+    }
+
+    /// The pane takes the keyboard, as on a press (the owner focuses it on `Pressed`): a
+    /// composition ends, the selection goes, and an open find bar hands the keys back.
+    fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_composition(cx);
+        self.leave_copy_mode(cx);
         window.focus(&self.focus, cx);
         cx.emit(TerminalEvent::Pressed);
         let find_open = self
@@ -838,10 +1165,33 @@ impl TerminalView {
         if find_open {
             self.find_in.user_input = true;
         }
-        self.press = self
-            .backend
-            .screen(self.id)
-            .and_then(|s| self.cell_under(ev.position, &s));
+    }
+
+    /// Files or folders dropped from Finder: the pane takes the keys and their escaped paths
+    /// go in as one paste (bracketed paste applies), as Terminal.app and Rex's Insert File.
+    /// The pane may not be focused yet (the shell focuses it on `Pressed`), so this skips the
+    /// focus check `feed` makes. `Dropped` then tells the owner, which closes the launcher,
+    /// popover and menus (a drop has no mouse-down, so their outside-press handlers never
+    /// run) and shows a notice for refused names.
+    fn on_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dropped = dropped_paths_text(paths.paths());
+        let typed = !dropped.text.is_empty();
+        if typed {
+            self.take_keys(window, cx);
+            let paste = [InputEvent::Paste(dropped.text)];
+            self.with_state(|this, st| this.send_with(st, &paste, cx));
+        }
+        if typed || dropped.skipped > 0 {
+            cx.emit(TerminalEvent::Dropped {
+                typed,
+                skipped: dropped.skipped,
+            });
+        }
         cx.notify();
     }
 
@@ -854,8 +1204,16 @@ impl TerminalView {
     /// move here while [`dragging`](Self::dragging), so the selection keeps following outside
     /// the pane, clamped to the grid by `cell_at` (as egui). A drag that never leaves its press
     /// cell selects nothing (egui's click), so a one-cell selection cannot be made by mouse.
+    /// A double- or triple-click selection already exists here, and `drag_to` extends it by
+    /// words or lines; if it was dropped mid-drag, it is rebuilt by the same unit from the
+    /// press cell, never as a character selection.
+    ///
+    /// The screen read here can be newer than the last frame's (the daemon mirror moves
+    /// between frames), so the selection first follows it, as `prepare` does, and is dropped
+    /// when the move cannot be matched; otherwise the pointer's cell would be read against
+    /// the old frame's lines.
     pub fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(press) = self.press else {
+        let Some((press, unit)) = self.press else {
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -867,26 +1225,191 @@ impl TerminalView {
         let Some(at) = self.cell_under(ev.position, &screen) else {
             return;
         };
-        let changed = self.with_state(|_, st| match &mut st.selection {
-            Some(sel) => {
-                sel.drag_to(&screen, at);
-                true
+        let changed = self.with_state(|_, st| {
+            if st.selection.as_mut().is_some_and(|s| !s.follow(&screen)) {
+                st.selection = None;
             }
-            None if at != press => {
-                let mut sel = Anchored::start(&screen, press);
-                sel.drag_to(&screen, at);
-                st.selection = Some(sel);
-                true
+            if st.selection.is_none() {
+                st.selection = match unit {
+                    Some(unit) => Anchored::by_unit(&screen, press, unit),
+                    None => (at != press).then(|| Anchored::start(&screen, press)),
+                };
             }
-            None => false,
+            match &mut st.selection {
+                Some(sel) => {
+                    sel.drag_to(&screen, at);
+                    true
+                }
+                None => false,
+            }
         });
         if changed == Some(true) {
             cx.notify();
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.press = None;
+    /// The left button went up, in the pane or out of it: the drag ends. With Copy on
+    /// selection on, a drag, double-click or triple-click that selected copies it as ⌘C does;
+    /// the selection stays. A click only cleared the selection (on press), so it copies nothing.
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.press.take().is_none() {
+            return;
+        }
+        self.with_state(|_, st| {
+            if st.copy_on_select {
+                copy_selection(st, cx);
+            }
+        });
+    }
+
+    /// Copy on selection for a view with its own state (the shell sets it from the settings).
+    pub fn set_copy_on_select(&mut self, on: bool) {
+        self.with_state(|_, st| st.copy_on_select = on);
+    }
+}
+
+/// Put the selection's text on the clipboard (⌘C, and Copy on selection); nothing when there
+/// is no selection or its text is empty.
+fn copy_selection(st: &TerminalState, cx: &mut App) {
+    if let Some(sel) = &st.selection {
+        let text = sel.text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+}
+
+/// F3: copy mode (see the module doc and core's `terminal::copy_mode`).
+impl TerminalView {
+    /// Copy mode is on in this pane.
+    pub fn in_copy_mode(&self) -> bool {
+        self.read_state(|s| s.copy.is_some())
+    }
+
+    /// Enter (`true`) or leave copy mode, as ⇧⌘X does in the workspace (standalone views,
+    /// tests).
+    pub fn set_copy_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        let changed = self
+            .with_state(|_, st| {
+                if on == st.copy.is_some() {
+                    return false;
+                }
+                st.copy = on.then(CopyMode::new);
+                if on {
+                    st.find = None;
+                    st.selection = None;
+                }
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            if !on {
+                self.copy_timer = None;
+            }
+            cx.emit(TerminalEvent::CopyMode);
+            cx.notify();
+        }
+    }
+
+    /// Leave copy mode, if on (a press in the pane, the pane losing the focus, ⌘F).
+    fn leave_copy_mode(&mut self, cx: &mut Context<Self>) {
+        if self.in_copy_mode() {
+            self.set_copy_mode(false, cx);
+        }
+    }
+
+    /// One key of copy mode's.
+    fn copy_key_with(&mut self, st: &mut TerminalState, key: CopyKey, cx: &mut Context<Self>) {
+        let Some(copy) = st.copy.as_mut() else {
+            return;
+        };
+        let out = copy.key(key);
+        self.copy_apply(st, out, cx);
+        cx.notify();
+    }
+
+    /// One frame of copy mode. The count is read before (`before`) and after the screen: one
+    /// that moved meanwhile cannot be paired with it, so that frame is skipped and another
+    /// asked for. The first frame puts the cursor at the terminal cursor.
+    fn copy_frame(
+        &mut self,
+        st: &mut TerminalState,
+        screen: &Screen,
+        before: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Copy mode takes no text: an open composition is dropped, never typed.
+        if self.ime.is_composing() {
+            let _ = self.ime.unmark();
+        }
+        st.preedit.clear();
+        let view = cx.entity_id();
+        if self.backend.scrolled_rows(self.id) != before {
+            // Skipped; the clock still runs (a yank's wait).
+            let now = self.clock(cx);
+            if let Some(copy) = st.copy.as_mut() {
+                let out = copy.tick(now);
+                self.copy_apply(st, out, cx);
+            }
+            window.on_next_frame(move |_, cx| cx.notify(view));
+            return;
+        }
+        let ended = self.backend.info(self.id).is_some_and(|i| i.exit.is_some());
+        let now = self.clock(cx);
+        let Some(copy) = st.copy.as_mut() else {
+            return;
+        };
+        let out = copy.observe(CopyFrame {
+            screen,
+            scrolled: before,
+            ended,
+            now,
+        });
+        // Drawing now: the scroll or the exit shows on another frame.
+        if self.copy_apply(st, out, cx) {
+            window.on_next_frame(move |_, cx| cx.notify(view));
+        }
+    }
+
+    /// Do what copy mode asks: scroll the viewport, fill the clipboard, open the find bar,
+    /// leave. True when the pane must be drawn again.
+    fn copy_apply(&mut self, st: &mut TerminalState, out: CopyOut, cx: &mut Context<Self>) -> bool {
+        let id = self.id;
+        let mut again = false;
+        if let Some(scroll) = out.scroll {
+            match scroll {
+                ViewScroll::By(lines) => {
+                    let _ = self.backend.scroll(id, lines);
+                }
+                ViewScroll::To { line, history } => {
+                    self.backend.scroll_to(id, line, history);
+                }
+            }
+            again = true;
+        }
+        if let Some(text) = out.yank.filter(|t| !t.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if let Some(why) = out.cancelled {
+            cx.emit(TerminalEvent::CopyCancelled(why));
+        }
+        if let Some(after) = out.repaint_after {
+            self.copy_timer = find_bar::repaint_timer(Some(Duration::from_secs_f64(after)), cx);
+        }
+        if out.exit {
+            st.copy = None;
+            self.copy_timer = None;
+            if out.find {
+                let platform = st.platform;
+                st.find
+                    .get_or_insert_with(|| FindBar::on(platform))
+                    .focus_field();
+            }
+            cx.emit(TerminalEvent::CopyMode);
+            again = true;
+        }
+        again
     }
 }
 
@@ -910,6 +1433,7 @@ impl TerminalView {
             cx.propagate();
             return;
         }
+        self.leave_copy_mode(cx);
         self.with_state(|_, st| {
             let platform = st.platform;
             st.find
@@ -1030,9 +1554,17 @@ impl TerminalView {
     /// model asks, close the bar on Esc / ×, and draw it.
     fn find_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.has_find() {
+            // Closed elsewhere (⇧⌘X enters copy mode and drops it): a field that had the
+            // keyboard gives it back to the pane, as the bar's own close does.
+            let had_keys = self.find_field_has_keys(window, cx);
             self.find_ui = None;
             self.find_timer = None;
             self.find_in = FindInputs::default();
+            if had_keys && self.focused {
+                window.focus(&self.focus, cx);
+            } else if had_keys {
+                window.blur(cx);
+            }
             return None;
         }
         if self.find_ui.is_none() {
@@ -1148,7 +1680,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focused {
+        if !self.focused || self.in_copy_mode() {
             return;
         }
         let composing = self.ime.is_composing();
@@ -1170,7 +1702,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focused {
+        if !self.focused || self.in_copy_mode() {
             return;
         }
         self.ime.set_marked_text(range, text, selected);
@@ -1266,8 +1798,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_find_next))
             .on_action(cx.listener(Self::on_find_prev))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_pointer_move))
+            .on_hover(cx.listener(Self::on_pane_hover))
+            // Typing must not end the hover (gpui's default does until the mouse moves), or ⌘
+            // after a command shows no underline over the link it printed (review M1).
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up));
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_drop(cx.listener(Self::on_drop_paths));
         // The caller paints the pane's surface when it set one; else the terminal background.
         if self.read_state(|s| s.surface.is_none()) {
             pane = pane.bg(hsla(t().term_bg));

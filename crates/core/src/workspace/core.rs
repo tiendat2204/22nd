@@ -23,11 +23,13 @@ use crate::commands::Platform;
 use crate::daemon::scope::{identity_scope, EpochFn, ScopeFn};
 use crate::features::Features;
 use crate::jobs::{refresh_due, JobHandle, Jobs, REFRESH_INTERVAL};
+use crate::keybindings::Keymap;
 use crate::launcher::Launcher;
 use crate::models::activity::ActivityState;
 use crate::notify::NotifyGlue;
 use crate::prefs::settings::{scheme_override, Prefs, Settings, SharedSettings};
 use crate::prefs::update_check::{self, UpdateChecker};
+use crate::terminal::input::EditKeys;
 use crate::terminal::TerminalState;
 use crate::waker::Waker;
 use crate::workspace::closing::Closing;
@@ -39,6 +41,7 @@ use crate::workspace::groups::GroupId;
 use crate::workspace::layout::{self, LayoutFile};
 use crate::workspace::pane_status::{self, PaneStatus, StatusTracker};
 use crate::workspace::program::ProgramTrack;
+use crate::workspace::quick::QuickState;
 use crate::workspace::rebuild::RebuildState;
 use crate::workspace::snapshot::{load_snapshot, tag_of, Snapshot};
 use crate::workspace::spawn::{PendingSpawn, PendingTyping};
@@ -131,6 +134,9 @@ pub struct WorkspaceCore {
     pub started: bool,
     /// Select this worktree once the next snapshot arrives (after create or add).
     pub pending_select: Option<PathBuf>,
+    /// G3: a link the Open link band confirmed, for the frontend to open
+    /// ([`Self::take_link_to_open`]).
+    pub link_to_open: Option<String>,
     /// Unregistering a repo, then refreshing.
     pub removing: Option<JobHandle<WsResult<()>>>,
     /// Per-session Done latches for the status marks; updated every frame.
@@ -178,6 +184,8 @@ pub struct WorkspaceCore {
     pub next_placeholder: SessionId,
     /// Login commands waiting for their shell's prompt.
     pub typing: Vec<PendingTyping>,
+    /// Resume lines (F1) waiting for their shell's prompt in the recorded directory.
+    pub resume_typing: Vec<crate::workspace::resume::PendingResume>,
     /// Kills run here, one after another, so a slow or refused kill never stalls a frame,
     /// a spawn or the sessions poll.
     pub kill_jobs: Jobs,
@@ -249,6 +257,11 @@ pub struct WorkspaceCore {
     pub rebuild: RebuildState,
     /// The Activity sidebar mode (`models::activity`).
     pub activity: ActivityState,
+    /// F4: the effective shortcuts (`keybindings.json` over the macOS table; the table alone
+    /// until [`Self::load_keymap`] runs with `Features::keybindings`).
+    pub keymap: Arc<Keymap>,
+    /// F5: the Quick Terminal's session (`workspace::quick`; never in `infos`).
+    pub quick: QuickState,
     /// Where [`WorkspaceCore::tick`]'s clock (seconds) starts.
     tick_origin: Instant,
     /// The window's focus as of the last `tick` (a change to focused forces a refresh).
@@ -293,6 +306,7 @@ impl WorkspaceCore {
             home: std::env::var_os("HOME").map(PathBuf::from),
             started: false,
             pending_select: None,
+            link_to_open: None,
             removing: None,
             pane_tracker: StatusTracker::default(),
             pane_statuses: HashMap::new(),
@@ -316,6 +330,7 @@ impl WorkspaceCore {
             fresh_spawns: BTreeSet::new(),
             next_placeholder: SessionId::MAX,
             typing: Vec::new(),
+            resume_typing: Vec::new(),
             kill_jobs: Jobs::new(waker.clone()),
             closing: Vec::new(),
             type_wait: TYPE_WAIT,
@@ -351,6 +366,8 @@ impl WorkspaceCore {
             focus_track: FocusTrack::default(),
             rebuild: RebuildState::default(),
             activity: ActivityState::default(),
+            keymap: Arc::new(Keymap::default()),
+            quick: QuickState::default(),
             tick_origin: Instant::now(),
             window_was_focused: true,
         };
@@ -371,6 +388,34 @@ impl WorkspaceCore {
         core
     }
 
+    /// F4: read `keybindings.json` from the settings root (with `Features::keybindings`; else,
+    /// or with no root, nothing changes). True when the effective table changed.
+    pub fn load_keymap(&mut self) -> bool {
+        let Some(root) = self
+            .settings_root
+            .as_ref()
+            .filter(|_| self.features.keybindings)
+        else {
+            return false;
+        };
+        let keymap = Keymap::load(root);
+        for w in keymap.warnings() {
+            eprintln!("22nd: {}: {w}", crate::keybindings::FILE);
+        }
+        let changed = *self.keymap != keymap;
+        self.keymap = Arc::new(keymap);
+        self.refresh_edit_keys();
+        changed
+    }
+
+    /// G1: every terminal types the text-editing chords the features and keymap allow.
+    fn refresh_edit_keys(&mut self) {
+        let keys = EditKeys::effective(self.features, &self.keymap);
+        for st in self.terminals.values_mut() {
+            st.edit_keys = keys.clone();
+        }
+    }
+
     /// Turn the Rex-adopt behaviours in `f` on (the gpui app, once at start).
     pub fn set_features(&mut self, f: Features) {
         if f.osc_notices && !self.features.osc_notices {
@@ -378,7 +423,15 @@ impl WorkspaceCore {
             // takes them, may not have run: it needs `program_status` or `osc_notices`).
             self.scoped.take_notices();
         }
+        let quick_on = f.quick_terminal && !self.features.quick_terminal;
         self.features = f;
+        if quick_on {
+            // F5: a quick session already listed is never a tab (`take_quick`).
+            let infos = std::mem::take(&mut self.infos);
+            let rest = self.take_quick(infos.into_values().collect());
+            self.infos = rest.into_iter().map(|s| (s.id, s)).collect();
+        }
+        self.refresh_edit_keys();
         // G7: the Activity mode ends with its feature.
         if !f.activity {
             self.leave_activity();
@@ -448,7 +501,7 @@ impl WorkspaceCore {
             .iter()
             .filter(|id| !self.infos.contains_key(id))
             .count();
-        listed + fresh + self.pending_spawns.len()
+        listed + fresh + self.pending_spawns.len() + self.quick_live()
     }
 
     /// Where the daemon epoch comes from, and how to scope the backend to one (default: a
@@ -546,10 +599,17 @@ impl WorkspaceCore {
         self.pending_spawns.clear();
         self.fresh_spawns.clear();
         self.typing.clear();
+        self.resume_typing.clear();
         // Kills under the old epoch: whatever they report is about another lineage.
         self.closing.clear();
         // Another lineage reuses ids: no launch record may carry over to a new session.
         self.agent_accounts = Default::default();
+        // Nor what notifications knew of them (the agent each last ran: G43).
+        self.notify.forget_sessions();
+        // Nor may a muted tab (E2): a rebuilt layout comes back unmuted.
+        self.program.muted.clear();
+        // Nor the Quick Terminal's session (F5): a fresh one starts when it shows.
+        self.forget_quick();
         self.sessions_gen += 1;
         // Closed items of the old lineage cannot be reopened (R5).
         if self.features.undo_close {
@@ -732,6 +792,7 @@ impl WorkspaceCore {
         self.terminals.entry(id).or_insert_with(|| {
             let mut s = TerminalState::new(id);
             s.set_platform(platform);
+            s.edit_keys = EditKeys::effective(self.features, &self.keymap);
             s
         })
     }
@@ -765,7 +826,7 @@ impl WorkspaceCore {
         let retry = self.check_epoch();
         self.poll_spawns();
         self.poll_closing();
-        let typing = self.poll_typing();
+        let typing = soonest(self.poll_typing(), self.poll_resume_typing());
         self.poll_jobs();
         soonest(retry, typing)
     }
@@ -823,6 +884,8 @@ impl WorkspaceCore {
             tick.wait(Some(at.saturating_duration_since(now)));
         }
         self.maybe_start();
+        // F5: a shown Quick Terminal without a shell gets one.
+        self.tick_quick();
         self.sync_agent_counts();
         // Each Rex-adopt step runs only with its flag (S8 reports, N3 notices).
         if self.features.program_status || self.features.osc_notices {

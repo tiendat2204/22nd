@@ -19,8 +19,10 @@ pub struct Closing {
 }
 
 impl WorkspaceCore {
-    /// Remove the pane showing `session` from the layout (no backend call).
+    /// Remove the pane showing `session` from the layout (no backend call). With Autobalance
+    /// Splits on (G8) the tab it leaves is evened, dragged dividers kept.
     pub fn forget_pane(&mut self, session: SessionId) {
+        let before = self.autobalance_on().then(|| self.layout.clone());
         for wt in self.layout.worktrees.values_mut() {
             wt.retain_tabs(|tab| {
                 let pane = tab.leaves().into_iter().find(|(_, s)| *s == session);
@@ -29,6 +31,9 @@ impl WorkspaceCore {
                     None => true,
                 }
             });
+        }
+        if let Some(before) = before {
+            self.autobalance_shrunk(&before);
         }
         self.layout.worktrees.retain(|_, w| !w.is_empty());
         self.mark_changed();
@@ -113,6 +118,7 @@ impl WorkspaceCore {
                     self.terminals.remove(&id);
                     self.infos.remove(&id);
                     self.fresh_spawns.remove(&id);
+                    self.quick_killed(id);
                 }
             }
         }

@@ -472,6 +472,8 @@ fn held_launcher_and_agent_keys_fire_once() {
         Command::CloseTab,
         Command::UndoClose,
         Command::ToggleActivity,
+        Command::CopyMode,
+        Command::ToggleFullScreen,
     ] {
         assert!(twenty2nd_gpui::shell::fires_once(c), "{c:?}");
     }
@@ -767,6 +769,56 @@ mod palette {
         assert_eq!(settings(&mut h).status_on_tabs, !before);
     }
 
+    /// G7 ("Change Theme…"): a theme row chooses the theme for its list, as a card on the
+    /// Themes page does, and the window re-themes at once.
+    #[test]
+    fn enter_on_theme_row_applies_and_repaints() {
+        let mut h = rig();
+        h.set_settings(|s| s.scheme = Scheme::Dark);
+        assert_eq!(t().name, dark().name);
+        h.keys("cmd-k");
+        h.type_text("dark theme");
+        let current: Vec<String> = rows(&mut h)
+            .iter()
+            .filter(|r| r.section == Section::Settings && r.entry.detail == "current")
+            .map(|r| r.entry.label.clone())
+            .collect();
+        assert_eq!(current, ["Theme: 22nd Dark (dark)"]);
+        h.keys("escape");
+        h.keys("cmd-k");
+        h.type_text("dark theme moss");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Theme {
+                dark: true,
+                id: "moss".to_owned()
+            })
+        );
+        h.keys("enter");
+        assert!(!open(&mut h), "a pick closes it");
+        assert_eq!(settings(&mut h).dark_theme, "moss");
+        assert_eq!(t().name, "Moss", "re-themed at once");
+        h.keys("cmd-k");
+        h.type_text("light theme paper");
+        assert_eq!(
+            selected_target(&mut h),
+            Target::Setting(SettingAction::Theme {
+                dark: false,
+                id: "paper".to_owned()
+            })
+        );
+        h.keys("enter");
+        let s = settings(&mut h);
+        assert_eq!(
+            (s.dark_theme.as_str(), s.light_theme.as_str()),
+            ("moss", "paper")
+        );
+        // Dark is still the scheme in use; Light shows Paper.
+        assert_eq!(t().name, "Moss");
+        h.set_settings(|s| s.scheme = Scheme::Light);
+        assert_eq!(t().name, "Paper");
+    }
+
     #[test]
     fn needs_you_tabs_listed_first_on_open() {
         let mut h = rig();
@@ -853,4 +905,107 @@ mod palette {
         h.type_text("spl");
         assert_eq!(query(&mut h), "spl", "typing still reaches the field");
     }
+}
+
+/// F4: a chord rebound in `keybindings.json` (then Reload Keybindings) runs its command, once
+/// while held, as the default chord did (the held-key interceptor reads the live bindings);
+/// the old chord no longer closes anything, and the palette shows the new chord.
+#[test]
+fn rebound_close_pane_fires_once_held() {
+    use twenty2nd_gpui::keymap::effective_chord;
+    let mut h = rig();
+    std::fs::write(
+        h.paths().root.join("keybindings.json"),
+        r#"[{ "command": "close_pane", "keys": "cmd-shift-x" }]"#,
+    )
+    .unwrap();
+    h.command(Command::ReloadKeybindings);
+    h.settle();
+    let chord = h.app(|cx| effective_chord(cx, Command::ClosePane));
+    assert_eq!(
+        chord.map(twenty2nd_gpui::keymap::keystroke).as_deref(),
+        Some("cmd-shift-x")
+    );
+    h.command(Command::SplitRight);
+    h.command(Command::SplitRight);
+    h.wait_core("the splits", |c| c.pending_spawns.is_empty());
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 3);
+    h.hold("cmd-w", 2);
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 3, "⌘W is unbound now");
+    h.hold("cmd-shift-x", 3);
+    h.settle();
+    assert_eq!(h.frame().panes.len(), 2, "one pane closed");
+    h.command(Command::OpenLauncher);
+    h.core_mut(|c| c.launcher_set_query("close pane"));
+    let hint = rows(&mut h)
+        .into_iter()
+        .find(|r| r.entry.target == Target::Command(Command::ClosePane))
+        .map(|r| r.entry.hint);
+    assert_eq!(hint.as_deref(), Some("⇧⌘X"));
+}
+
+/// The selected worktree's active tab: its capsule title and its focused pane's header.
+fn titles(h: &mut Harness) -> (String, String) {
+    h.core(|c| {
+        let sel = c.layout.selected.clone().unwrap();
+        let tab = c.layout.worktrees[&sel].active_tab().unwrap().clone();
+        let header = c.pane_title(tab.focused_session().unwrap());
+        (c.tab_info(&tab).title, header)
+    })
+}
+
+/// G6: ⌘K "rename tab" Enter turns the palette into a prompt (a caption, the field, no rows);
+/// a name and Enter label the tab. The next prompt is prefilled and all selected, so typing
+/// replaces it; Esc cancels; an empty answer clears. Rename Pane names the header. No key
+/// reaches a PTY.
+#[test]
+fn rename_tab_and_pane_through_the_prompt() {
+    let mut h = rig();
+    let mark = writes(&h).len();
+    let (auto_tab, auto_header) = titles(&mut h);
+    let rename = |h: &mut Harness, what: &str, c: Command| {
+        h.keys("cmd-k");
+        h.type_text(what);
+        assert_eq!(selected_target(h), Target::Command(c));
+        h.keys("enter");
+        assert!(open(h), "the prompt is the launcher, still open");
+        assert!(h.core(|c| c.launcher.as_ref().unwrap().prompt().is_some()));
+        assert!(rows(h).is_empty(), "a prompt lists no rows");
+        h.settle();
+        assert!(h.has_element("launcher-footer"));
+        assert!(field_focused(h));
+    };
+    rename(&mut h, "rename tab", Command::RenameTab);
+    assert!(h.has_element("launcher-head-Rename tab"));
+    assert_eq!(query(&mut h), "");
+    h.type_text("auth");
+    h.keys("enter");
+    assert!(!open(&mut h));
+    assert_eq!(titles(&mut h).0, "auth");
+    // Prefilled and all selected: typing replaces it.
+    rename(&mut h, "rename tab", Command::RenameTab);
+    assert_eq!(query(&mut h), "auth");
+    h.type_text("api");
+    assert_eq!(query(&mut h), "api");
+    // Esc cancels.
+    h.keys("escape");
+    assert!(!open(&mut h));
+    assert_eq!(titles(&mut h).0, "auth");
+    // An empty answer clears it.
+    rename(&mut h, "rename tab", Command::RenameTab);
+    h.keys("backspace");
+    assert_eq!(query(&mut h), "");
+    h.keys("enter");
+    assert_eq!(titles(&mut h).0, auto_tab);
+    // A pane.
+    rename(&mut h, "rename pane", Command::RenamePane);
+    assert!(h.has_element("launcher-head-Rename pane"));
+    h.type_text("server");
+    h.keys("enter");
+    assert_eq!(titles(&mut h), ("server".to_owned(), "server".to_owned()));
+    assert_ne!(auto_header, "server");
+    h.settle();
+    assert_eq!(writes(&h)[mark..].to_vec(), vec![], "no key reached a PTY");
 }

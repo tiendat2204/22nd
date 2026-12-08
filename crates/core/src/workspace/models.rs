@@ -21,7 +21,7 @@ use crate::accounts::session_accounts::Launched;
 use crate::commands::{hint, Command, Platform};
 use crate::jobs::REFRESH_INTERVAL;
 use crate::launcher;
-use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, WorktreeRow};
+use crate::models::sidebar::{RepoRow, SidebarModel, StatusCounts, TabRow, WorktreeRow};
 use crate::models::status::{self, Focus, Notice, StatusModel};
 use crate::models::tabs::{self, TabInfo};
 use crate::notify::{NotifyGlue, PhaseFact, SessionFacts, StatusAction};
@@ -157,11 +157,80 @@ impl WorkspaceCore {
                 || self.accounts.needs_attention()
                 || self.updates.update_available(),
             quota,
+            tabs: self.sidebar_tabs(),
         }
+    }
+
+    /// The selected worktree's tabs as sidebar rows (F2), group by group: each with the
+    /// capsule's title and status mark; the focused group's active tab is the selected one.
+    /// Empty unless `Features::sidebar_tabs` and the `sidebar_tabs` setting are both on.
+    pub fn sidebar_tabs(&self) -> Vec<TabRow> {
+        if !(self.features.sidebar_tabs && self.prefs.sidebar_tabs) {
+            return Vec::new();
+        }
+        let Some(wt) = self
+            .layout
+            .selected
+            .as_ref()
+            .and_then(|s| self.layout.worktrees.get(s))
+        else {
+            return Vec::new();
+        };
+        let active = wt
+            .active_tab()
+            .and_then(|t| t.leaves().first().map(|l| l.0));
+        wt.tabs()
+            .filter_map(|tab| {
+                let pane = tab.leaves().first()?.0;
+                let info = self.tab_info(tab);
+                Some(TabRow {
+                    pane,
+                    icon: tabs::tab_icon(&info),
+                    mark: tabs::capsule_mark(info.status, self.prefs.status_on_tabs),
+                    selected: active == Some(pane),
+                    label: info.title,
+                })
+            })
+            .collect()
     }
 
     pub fn name_of(&self, id: SessionId) -> String {
         tabs::session_name(self.infos.get(&id), &self.shell)
+    }
+
+    /// The label of `id`'s pane header and of its tab (when focused): [`tabs::display_title`]
+    /// with the pane's user label ([`pane_label`](Self::pane_label)) and its program's reported
+    /// title ([`program_title`](Self::program_title)), if any.
+    pub fn pane_title(&self, id: SessionId) -> String {
+        tabs::display_title(
+            self.pane_label(id),
+            self.infos.get(&id),
+            self.program_title(id),
+            &self.shell,
+        )
+    }
+
+    /// The user label (Rename Pane, G6) of the pane showing `id`. `None` unless
+    /// `Features::full_palette` (which runs the rename commands): the egui app keeps labels
+    /// in `layout.json` but never shows them.
+    pub fn pane_label(&self, id: SessionId) -> Option<&str> {
+        if !self.features.full_palette {
+            return None;
+        }
+        self.layout
+            .worktrees
+            .values()
+            .flat_map(|w| w.tabs())
+            .find_map(|t| t.session_label(id))
+    }
+
+    /// Tab `t`'s user label (Rename Tab, G6), cleaned; `None` without
+    /// `Features::full_palette`, as [`pane_label`](Self::pane_label).
+    pub fn tab_label(&self, t: &Tab) -> Option<String> {
+        if !self.features.full_palette {
+            return None;
+        }
+        t.label.as_deref().and_then(tabs::clean_label)
     }
 
     /// What a tab's bar cell shows; its key is its first pane (pane ids are unique).
@@ -171,9 +240,11 @@ impl WorkspaceCore {
         let focused = t.focused_session();
         let name = focused.map_or_else(String::new, |s| self.name_of(s));
         let focused_info = focused.and_then(|s| self.infos.get(&s));
-        let title = focused.map_or_else(String::new, |_| {
-            tabs::display_title(focused_info, &self.shell)
-        });
+        // G6: the tab's own label first, then its focused pane's title (the pane's label, the
+        // program's title, the OSC title, the name).
+        let title = self
+            .tab_label(t)
+            .unwrap_or_else(|| focused.map_or_else(String::new, |s| self.pane_title(s)));
         let leaves = t.leaves();
         let statuses: Vec<_> = leaves
             .iter()
@@ -244,6 +315,7 @@ impl WorkspaceCore {
                         continue;
                     };
                     let state = self.pane_badge(session);
+                    let label = self.tab_label(tab);
                     // The full palette shows what a blocked agent asks, in place of the place.
                     let detail = self.blocked_msg(session).unwrap_or_else(|| place.clone());
                     tabs.push(launcher::Entry {
@@ -252,10 +324,16 @@ impl WorkspaceCore {
                             pane,
                         },
                         icon: tabs::tab_icon(&info),
-                        label: info.name,
+                        // A renamed tab shows its label (G6) and is found by its name too.
+                        label: label.clone().unwrap_or_else(|| info.name.clone()),
                         detail,
                         hint: String::new(),
                         state,
+                        alias: if label.is_some() {
+                            info.name
+                        } else {
+                            String::new()
+                        },
                     });
                 }
             }
@@ -267,6 +345,7 @@ impl WorkspaceCore {
                 detail: repo,
                 hint: String::new(),
                 state,
+                alias: String::new(),
             });
         }
         launcher::Input {
@@ -425,6 +504,10 @@ impl WorkspaceCore {
         {
             m.notices.push(Notice::Warning(text.to_owned()));
         }
+        // F4: what was wrong with `keybindings.json` (empty unless the gpui app loaded one).
+        if let Some(text) = self.keymap.warning() {
+            m.notices.push(Notice::Warning(text));
+        }
         m
     }
 
@@ -472,6 +555,16 @@ impl WorkspaceCore {
         }
     }
 
+    /// The TCP ports `session`'s processes listen on, sorted (the header's ports chip). Empty
+    /// without `Features::ports_chip`, while the shell starts, or when the backend reports
+    /// none (the in-process backend never does).
+    pub fn pane_ports(&self, session: SessionId) -> Vec<u16> {
+        if !self.features.ports_chip || is_provisional(session) {
+            return Vec::new();
+        }
+        self.scoped.ports(session)
+    }
+
     /// Notifications and keep-awake from now on (inert until set).
     pub fn set_notify(&mut self, glue: NotifyGlue) {
         self.notify = glue;
@@ -509,16 +602,23 @@ impl WorkspaceCore {
                 .collect();
             self.notify.set_facts(key, facts);
         }
+        // Muted tabs (E2): their sessions are silenced from this tick on.
+        self.sync_muted();
         let focused = self.focused_session_now();
         let selected = self.layout.selected.as_deref().map(tag_of);
+        // Program phases are read first: a report that changed drops the phase the debounce
+        // held before `tick` polls it out (G10).
+        let facts = self.features.program_status.then(|| self.phase_facts());
+        if let Some(facts) = &facts {
+            self.notify.settle_phases(facts);
+        }
         let deadline = self
             .notify
             .tick_cached(now, focused, selected.as_deref(), window_focused);
-        if !self.features.program_status {
+        let Some(facts) = facts else {
             return deadline;
-        }
+        };
         // Program phases: notifications by the matrix, and the sound queue.
-        let facts = self.phase_facts();
         let phases = self
             .notify
             .tick_phases(now, &facts, focused, window_focused);
@@ -770,6 +870,35 @@ pub fn pane_header_right(status: PaneStatus, age_secs: Option<f64>) -> Option<(S
         PaneStatus::Error => Some(("error".to_owned(), t().error)),
         PaneStatus::Idle | PaneStatus::None => None,
     }
+}
+
+/// The ports chip: its height, its text's inset, and the space between it and the title.
+pub const HEADER_CHIP_H: f32 = 18.0;
+pub const HEADER_CHIP_PAD_X: f32 = 6.0;
+pub const HEADER_CHIP_GAP: f32 = 8.0;
+
+/// The ports chip's text: the first (lowest) port, and how many more (`:5173`, `:3000 +1`);
+/// `None` without ports.
+pub fn ports_chip_text(ports: &[u16]) -> Option<String> {
+    let (first, rest) = ports.split_first()?;
+    Some(if rest.is_empty() {
+        format!(":{first}")
+    } else {
+        format!(":{first} +{}", rest.len())
+    })
+}
+
+/// What a click on the ports chip opens.
+pub fn port_url(port: u16) -> String {
+    format!("http://localhost:{port}")
+}
+
+/// Whether a chip `chip_w` wide fits in `room` (from the title's start to the status text,
+/// mark or buttons) beside a title `title_w` wide: the title keeps its own width, or
+/// [`HEADER_TITLE_MIN`] when longer, as in [`header_fit`]. The chip goes before the title is
+/// cut further, and before any button.
+pub fn ports_chip_fits(room: f32, chip_w: f32, title_w: f32) -> bool {
+    room - chip_w - HEADER_CHIP_GAP >= title_w.min(HEADER_TITLE_MIN)
 }
 
 /// The widest running text the header's fit reserves room for while the age ticks (monospace,

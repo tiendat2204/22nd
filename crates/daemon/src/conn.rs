@@ -273,8 +273,10 @@ fn handle(
                 out.attached.insert(session, gen);
                 drop(out);
                 let _ = tx.send(RegistryEvent::Dirty(session));
-                // The latest report too, after the screen request (see `report`).
+                // The latest report too, after the screen request (see `report`), and the
+                // listening ports.
                 let _ = tx.send(RegistryEvent::Report(session));
+                let _ = tx.send(RegistryEvent::Ports(session));
                 None
             } else {
                 Some(DaemonMsg::Error {
@@ -558,6 +560,14 @@ fn write_loop(
                             session: id,
                             report,
                         });
+                        // The conversation rides with every report (F1), once known.
+                        notices.extend(registry.resume_msg(id));
+                    }
+                }
+                RegistryEvent::Ports(id) => {
+                    queue.take_ports(id);
+                    if let Some(ports) = registry.ports(id) {
+                        notices.push(DaemonMsg::Ports { session: id, ports });
                     }
                 }
                 RegistryEvent::Notice(id, notice) => {

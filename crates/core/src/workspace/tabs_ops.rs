@@ -1,6 +1,7 @@
 //! Tab, group and pane operations on the selected worktree: focus, split, close (asking first
 //! when agents run), step, drag-and-drop and divider drags.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use twenty2nd_accounts::{AccountId, Selection, Tool};
@@ -8,18 +9,26 @@ use twenty2nd_proto::SessionId;
 
 use crate::accounts::session_accounts::Launched;
 use crate::commands::Command;
-use crate::daemon::wiring::{bare_launch_line, deferred_launch_line};
+use crate::daemon::wiring::deferred_launch_line;
 use crate::geom::Rect;
 use crate::models::group_geom::Drop;
 use crate::models::tabs::{TabAction, TabDrag};
-use crate::workspace::commands::Effects;
+use crate::workspace::commands::{lock_settings, Effects};
 use crate::workspace::core::WorkspaceCore;
 use crate::workspace::dialogs_flow::Dialog;
 use crate::workspace::frame_cache::{min_extent_ratio, min_group, min_group_w, MIN_PANE};
 use crate::workspace::groups::WorktreeTabs;
 use crate::workspace::groups::{GroupId, Side};
+use crate::workspace::layout::LayoutFile;
 use crate::workspace::panes::{Dir, PaneId, Tab, DIVIDER};
 use crate::workspace::spawn::is_provisional;
+
+/// The launcher's command for `tool` with account `name` (an `AccountId` or `system`) through
+/// the shim at `shim` (both already checked to hold no quote, CR or LF): `env` takes the
+/// override as an argument, so csh-family and fish shells work as well as POSIX ones.
+pub fn account_command(tool: Tool, name: &str, shim: &str) -> String {
+    format!("/usr/bin/env {}='{}' '{}'", tool.override_env(), name, shim)
+}
 
 impl WorkspaceCore {
     pub fn selected_tabs_mut(&mut self) -> Option<&mut WorktreeTabs> {
@@ -154,6 +163,61 @@ impl WorkspaceCore {
         }
     }
 
+    /// Autobalance Splits (G8) acts: its feature (gpui) and its setting are both on.
+    pub(crate) fn autobalance_on(&self) -> bool {
+        self.features.autobalance_splits && lock_settings(&self.settings).autobalance_splits
+    }
+
+    /// The body a tab of `group` in `worktree` is laid out in: that group's pane area from
+    /// the last frame when `worktree` is the selected one, else the whole pane area (the
+    /// window has the same size whichever worktree shows).
+    pub(crate) fn tab_area(&self, worktree: &Path, group: GroupId) -> Rect {
+        let selected = self.layout.selected.as_deref() == Some(worktree);
+        self.cache
+            .pane_areas
+            .iter()
+            .find(|(g, _)| selected && *g == group)
+            .map_or(self.cache.panes_area, |(_, r)| *r)
+    }
+
+    /// Autobalance Splits (G8) for every tab with fewer panes than it had in `before` (a pane
+    /// left it: a close, or a session gone from the sessions poll), dragged dividers kept where
+    /// they were in `before`. Tabs are matched by a pane id they still hold. Nothing when
+    /// Autobalance Splits is off.
+    pub(crate) fn autobalance_shrunk(&mut self, before: &LayoutFile) {
+        if !self.autobalance_on() {
+            return;
+        }
+        let mut had: BTreeMap<PaneId, &Tab> = BTreeMap::new();
+        for tab in before.worktrees.values().flat_map(|w| w.tabs()) {
+            had.extend(tab.leaves().into_iter().map(|(p, _)| (p, tab)));
+        }
+        let mut shrunk = Vec::new();
+        for (path, wt) in &self.layout.worktrees {
+            for g in wt.groups() {
+                for (i, tab) in g.tabs.iter().enumerate() {
+                    let leaves = tab.leaves();
+                    let old = leaves.first().and_then(|(p, _)| had.get(p));
+                    if let Some(old) = old.filter(|t| t.leaves().len() > leaves.len()) {
+                        shrunk.push((path.clone(), g.id, i, *old));
+                    }
+                }
+            }
+        }
+        for (path, group, i, old) in shrunk {
+            let area = self.tab_area(&path, group);
+            let tab = self
+                .layout
+                .worktrees
+                .get_mut(&path)
+                .and_then(|w| w.group_mut(group))
+                .and_then(|g| g.tabs.get_mut(i));
+            if let Some(tab) = tab {
+                tab.autobalance_from(old, area);
+            }
+        }
+    }
+
     pub fn split(&mut self, dir: Dir) {
         let area = self.focused_body();
         let Some(tab) = self.active_tab_mut() else {
@@ -173,8 +237,11 @@ impl WorkspaceCore {
             return;
         };
         let pane = self.layout.alloc_pane();
+        let auto = self.autobalance_on();
         if let Some(tab) = self.active_tab_mut() {
-            tab.split(dir, pane, id, area, MIN_PANE);
+            if tab.split(dir, pane, id, area, MIN_PANE) && auto {
+                tab.autobalance(area);
+            }
         }
         self.mark_changed();
     }
@@ -396,15 +463,32 @@ impl WorkspaceCore {
         // One Selection decides both what is typed and what is recorded: the picker may move
         // before the shim runs, so the line always names the account explicitly.
         let chosen = account.or_else(|| self.accounts.selection_of(tool));
+        let Some((command, launched)) = self.agent_command(tool, chosen) else {
+            return;
+        };
+        let line = format!("{command}\r");
+        self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
+    }
+
+    /// The command (no `\r`) that starts `tool` with `chosen` in a shell, and the account it
+    /// is recorded as: the shim by its absolute path with the account override, or the bare
+    /// name while accounts are not loaded (`None`). `None` (and a status message) when it
+    /// cannot be typed safely: an invalid account id, no shim, or a shim path with a quote.
+    /// Shared by the launcher and program resume (F1).
+    pub(crate) fn agent_command(
+        &mut self,
+        tool: Tool,
+        chosen: Option<Selection>,
+    ) -> Option<(String, Launched)> {
         // The id reaches a shell line: only a valid one (lowercase letters, digits, `-`), and
         // quoted anyway.
         if let Some(Selection::Account(id)) = &chosen {
             if AccountId::parse(id.as_str()).is_err() {
                 self.message = Some("invalid account id".to_owned());
-                return;
+                return None;
             }
         }
-        let (line, launched) = match &chosen {
+        Some(match &chosen {
             Some(sel) => {
                 let name = match sel {
                     Selection::Account(id) => id.as_str(),
@@ -418,7 +502,7 @@ impl WorkspaceCore {
                     Some(home) => home.layout().shim(tool),
                     None => {
                         self.message = Some("accounts are not ready: nothing was launched".into());
-                        return;
+                        return None;
                     }
                 };
                 let shown = shim.to_string_lossy().into_owned();
@@ -427,26 +511,17 @@ impl WorkspaceCore {
                         "the {} shim is missing ({shown}): nothing was launched",
                         tool.name()
                     ));
-                    return;
+                    return None;
                 }
                 if shown.contains(['\'', '\n', '\r']) {
                     self.message = Some("the shim path cannot be typed safely".into());
-                    return;
+                    return None;
                 }
-                (
-                    format!(
-                        "/usr/bin/env {}='{}' '{}'\r",
-                        tool.override_env(),
-                        name,
-                        shown
-                    ),
-                    sel.clone().into(),
-                )
+                (account_command(tool, name, &shown), sel.clone().into())
             }
             // Accounts not loaded yet: the shim reads the selection; the account is unknown.
-            None => (bare_launch_line(tool), Launched::Unknown),
-        };
-        self.open_shell_tab(Some((line.into_bytes(), tool, launched)));
+            None => (tool.name().to_owned(), Launched::Unknown),
+        })
     }
 
     /// How many tabs group `group` of the selected worktree holds.
@@ -522,10 +597,17 @@ impl WorkspaceCore {
         self.mark_changed();
     }
 
-    /// A drag of the divider at `path` in group `group`'s active tab asks for `ratio`.
+    /// A drag of the divider at `path` in group `group`'s active tab asks for `ratio`. With
+    /// `Features::autobalance_splits` (gpui) the split is marked as dragged, whether the
+    /// setting is on or not, so Autobalance Splits keeps it once turned on.
     pub fn drag_pane_divider(&mut self, group: GroupId, path: &[bool], ratio: f32) {
+        let mark = self.features.autobalance_splits;
         if let Some(t) = self.group_tab_mut(group) {
-            t.set_ratio(path, ratio);
+            if mark {
+                t.drag_ratio(path, ratio);
+            } else {
+                t.set_ratio(path, ratio);
+            }
         }
         self.mark_changed();
     }

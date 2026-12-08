@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use twenty2nd_accounts::Tool;
+use twenty2nd_design::icons::Icon;
 use twenty2nd_design::status::MarkKind;
 use twenty2nd_design::theme::{t, Theme};
 use twenty2nd_design::tokens::{
@@ -15,6 +16,7 @@ use twenty2nd_design::Rgba;
 
 use crate::accounts::quota::ProviderUsage;
 use crate::geom::{pos2, vec2, Rect, Vec2};
+use crate::workspace::panes::PaneId;
 
 /// Horizontal padding inside the sidebar.
 pub const PAD: f32 = LAYOUT_SIDE_PAD;
@@ -66,6 +68,11 @@ pub const FOOT_PAD: f32 = 8.0;
 pub const ACCT_LOGO: f32 = 13.0;
 pub const ACCT_LOGO_GAP: f32 = 5.0;
 pub const ACCT_GAP: f32 = 10.0;
+/// A tab row (F2) is a worktree row's height, on the same grid.
+pub const TAB_H: f32 = ROW_H;
+/// A tab row's fill starts this much further in than a worktree row's, so its glyph sits under
+/// the branch text.
+pub const TAB_INDENT: f32 = GLYPH + GAP;
 
 /// One worktree row.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +89,22 @@ pub struct WorktreeRow {
     pub unread: bool,
     /// Main worktrees and folders cannot be deleted from the sidebar.
     pub deletable: bool,
+}
+
+/// One tab of the selected worktree, listed under its row (F2, Rex B2; gpui with the
+/// `sidebar_tabs` setting).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabRow {
+    /// The tab's first pane: a click focuses the tab through it.
+    pub pane: PaneId,
+    /// The capsule's title (`TabInfo::title`).
+    pub label: String,
+    /// A bot for an agent, a terminal otherwise (`tabs::tab_icon`).
+    pub icon: Icon,
+    /// The capsule's status mark (`tabs::capsule_mark`).
+    pub mark: Option<MarkKind>,
+    /// The focused group's active tab.
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +146,9 @@ pub struct SidebarModel {
     /// The selected accounts' usage, read once per frame for the gear badge, the status line
     /// and the ⚙ popover.
     pub quota: Vec<ProviderUsage>,
+    /// The selected worktree's tabs, listed under its row (F2); empty unless the gpui app has
+    /// `sidebar_tabs` on (egui never does).
+    pub tabs: Vec<TabRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -155,6 +181,11 @@ impl SidebarModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarAction {
     Select(PathBuf),
+    /// A tab row was clicked (F2): select its worktree and focus the tab holding `pane`.
+    SelectTab {
+        worktree: PathBuf,
+        pane: PaneId,
+    },
     ToggleCollapse(PathBuf),
     NewWorktree(PathBuf),
     DeleteWorktree {
@@ -304,10 +335,14 @@ pub enum ListRow {
     OtherHead,
     Other(usize),
     AddRepo,
+    /// `SidebarModel::tabs[k]`, under the selected worktree's row (F2).
+    Tab(usize),
 }
 
 /// The list rows from `top`, each with its y range `(top, bottom)`: per repo a repo row then
 /// (unless collapsed) its error and worktree rows, the `other` group, then the add-repo row.
+/// The selected worktree's row is followed by its tab rows (F2: none while `model.tabs` is
+/// empty, as in egui).
 pub fn list_layout(top: f32, model: &SidebarModel) -> Vec<(ListRow, (f32, f32))> {
     let mut out = Vec::new();
     let mut y = top;
@@ -315,25 +350,65 @@ pub fn list_layout(top: f32, model: &SidebarModel) -> Vec<(ListRow, (f32, f32))>
         out.push((row, (y, y + h)));
         y += h;
     };
+    let tabs = model.tabs.len();
     for (i, repo) in model.repos.iter().enumerate() {
         push(ListRow::Repo(i), REPO_H);
         if !repo.collapsed {
             if repo.error.is_some() {
                 push(ListRow::RepoError(i), ROW_H);
             }
-            for j in 0..repo.worktrees.len() {
+            for (j, wt) in repo.worktrees.iter().enumerate() {
                 push(ListRow::Worktree(i, j), ROW_H);
+                if wt.selected {
+                    (0..tabs).for_each(|k| push(ListRow::Tab(k), TAB_H));
+                }
             }
         }
     }
     if !model.other.is_empty() {
         push(ListRow::OtherHead, REPO_H);
-        for j in 0..model.other.len() {
+        for (j, wt) in model.other.iter().enumerate() {
             push(ListRow::Other(j), ROW_H);
+            if wt.selected {
+                (0..tabs).for_each(|k| push(ListRow::Tab(k), TAB_H));
+            }
         }
     }
     push(ListRow::AddRepo, ADD_H);
     out
+}
+
+/// The worktree the tab rows belong to: the selected row's path, when it is in the list (not
+/// inside a collapsed repo).
+pub fn tabs_worktree(model: &SidebarModel) -> Option<&Path> {
+    model
+        .repos
+        .iter()
+        .filter(|r| !r.collapsed)
+        .flat_map(|r| &r.worktrees)
+        .chain(&model.other)
+        .find(|w| w.selected)
+        .map(|w| w.path.as_path())
+}
+
+/// A tab row's rounded fill (selected or hovered): a worktree row's, [`TAB_INDENT`] further in.
+pub fn tab_fill(row: Rect) -> Rect {
+    let fill = row_fill(row);
+    Rect::from_min_max(pos2(fill.min.x + TAB_INDENT, fill.min.y), fill.max)
+}
+
+/// A tab row's cells: its program glyph (under the worktree's branch text), its label (up to
+/// the mark) and its status mark (the worktree marks' column).
+pub fn tab_cells(row: Rect) -> (Rect, Rect, Rect) {
+    let fill = tab_fill(row);
+    let gx = fill.min.x + ROW_PAD_L;
+    let glyph = Rect::from_min_max(pos2(gx, row.min.y), pos2(gx + GLYPH, row.max.y));
+    let mark = worktree_cells(row).1;
+    let label = Rect::from_min_max(
+        pos2(glyph.max.x + GAP, row.min.y),
+        pos2((mark.min.x - NAME_GAP).max(glyph.max.x + GAP), row.max.y),
+    );
+    (glyph, label, mark)
 }
 
 /// A worktree row's rounded fill (selected or hovered).
@@ -488,6 +563,7 @@ mod tests {
             ],
             gear_badge: false,
             quota: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -522,6 +598,88 @@ mod tests {
         assert_eq!(rows[1], (ListRow::Worktree(0, 0), (REPO_H, REPO_H + ROW_H)));
         assert_eq!(rows.last().unwrap().0, ListRow::AddRepo);
         // A worktree row holds a 13 px line with room to spare.
+    }
+
+    fn tab_row(k: u64, selected: bool) -> TabRow {
+        TabRow {
+            pane: PaneId(k),
+            label: format!("tab-{k}"),
+            icon: Icon::SquareTerminal,
+            mark: None,
+            selected,
+        }
+    }
+
+    #[test]
+    fn tab_rows_follow_the_selected_worktree() {
+        let plain = demo_model(&[3, 2]);
+        let before = list_layout(0.0, &plain);
+        // No tabs (egui, or the setting off): the rows are exactly today's.
+        assert!(!before.iter().any(|(r, _)| matches!(r, ListRow::Tab(_))));
+        let mut m = plain.clone();
+        m.tabs = vec![tab_row(1, false), tab_row(4, true)];
+        let rows = list_layout(0.0, &m);
+        let kinds: Vec<ListRow> = rows.iter().map(|(r, _)| *r).collect();
+        assert_eq!(
+            kinds[..6],
+            [
+                ListRow::Repo(0),
+                ListRow::Worktree(0, 0),
+                ListRow::Worktree(0, 1),
+                ListRow::Tab(0),
+                ListRow::Tab(1),
+                ListRow::Worktree(0, 2),
+            ]
+        );
+        assert_eq!(rows.len(), before.len() + 2);
+        // On the worktree grid, and everything below moves down by two rows.
+        assert_eq!(rows[3].1, (REPO_H + 2.0 * ROW_H, REPO_H + 3.0 * ROW_H));
+        assert_eq!(TAB_H, ROW_H);
+        let end = |r: &[(ListRow, (f32, f32))]| r.last().unwrap().1 .1;
+        assert_eq!(end(&rows), end(&before) + 2.0 * TAB_H);
+        assert_eq!(tabs_worktree(&m), Some(Path::new("/w/b0-1")));
+        // A collapsed repo hides its worktrees and so their tabs.
+        m.repos[0].collapsed = true;
+        let rows = list_layout(0.0, &m);
+        assert!(!rows.iter().any(|(r, _)| matches!(r, ListRow::Tab(_))));
+        assert_eq!(tabs_worktree(&m), None);
+        // A selected `other` entry gets them too.
+        m.repos[0].worktrees[1].selected = false;
+        m.repos[0].collapsed = false;
+        m.other = vec![wt_row("loose", true, None, None)];
+        let rows = list_layout(0.0, &m);
+        let n = rows.len();
+        assert_eq!(rows[n - 4].0, ListRow::Other(0));
+        assert_eq!(rows[n - 3].0, ListRow::Tab(0));
+        assert_eq!(rows[n - 2].0, ListRow::Tab(1));
+        assert_eq!(rows[n - 1].0, ListRow::AddRepo);
+        assert_eq!(tabs_worktree(&m), Some(Path::new("/w/loose")));
+        // Nothing selected: no tab rows.
+        m.other[0].selected = false;
+        assert!(!list_layout(0.0, &m)
+            .iter()
+            .any(|(r, _)| matches!(r, ListRow::Tab(_))));
+    }
+
+    #[test]
+    fn tab_cells_sit_under_the_branch_text() {
+        let row = r(0.0, 100.0, 280.0, 100.0 + TAB_H);
+        let (glyph, label, mark) = tab_cells(row);
+        let branch_x = row_fill(row).min.x + ROW_PAD_L + GLYPH + GAP;
+        assert_eq!(glyph.min.x, branch_x);
+        assert_eq!(glyph.width(), GLYPH);
+        assert_eq!(label.min.x, glyph.max.x + GAP);
+        assert_eq!(label.max.x, mark.min.x - NAME_GAP);
+        // The mark is the worktree marks' column.
+        assert_eq!(mark, worktree_cells(row).1);
+        assert_eq!(tab_fill(row).min.x, row_fill(row).min.x + TAB_INDENT);
+        assert_eq!(tab_fill(row).max, row_fill(row).max);
+        for c in [glyph, label, mark] {
+            assert_eq!((c.min.y, c.max.y), (row.min.y, row.max.y));
+        }
+        // Too narrow: the label never runs backwards.
+        let (_, label, _) = tab_cells(r(0.0, 0.0, 60.0, TAB_H));
+        assert!(label.width() >= 0.0);
     }
 
     #[test]

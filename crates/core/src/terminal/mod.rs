@@ -1,9 +1,12 @@
 //! Terminal logic shared by every frontend.
 
 pub mod colors;
+pub mod copy_mode;
 pub mod find;
 pub mod glyphs;
 pub mod input;
+pub mod links;
+pub mod paste;
 pub mod selection;
 pub mod state;
 

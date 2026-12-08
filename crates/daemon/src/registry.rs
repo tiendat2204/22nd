@@ -32,6 +32,9 @@ pub enum RegistryEvent {
     /// A one-shot terminal notice (OSC 9 / 777). A coalesced subscriber gets at most
     /// [`MAX_QUEUED_NOTICES`] queued at once; more are dropped.
     Notice(SessionId, TermNotice),
+    /// The session's listening ports changed (or a client attached): clients send the latest
+    /// ([`Registry::ports`]). Coalesced like `Report`.
+    Ports(SessionId),
     /// Frames for one connection only, written in order after everything queued on it before
     /// (an `Unpark` answer must follow the `Removed` its park queued). Never broadcast.
     Frames(Vec<twenty2nd_proto::DaemonMsg>),
@@ -56,6 +59,8 @@ pub(crate) struct Entry {
     exit_logged: Mutex<bool>,
     /// Program report, hook records and hook token (see `report` and `hook`).
     pub(crate) report: Mutex<crate::report::ReportState>,
+    /// Listening TCP ports last found by [`Registry::poll_ports`], sorted.
+    ports: Mutex<Vec<u16>>,
 }
 
 impl Entry {
@@ -94,6 +99,7 @@ struct Queued {
     dirty: HashSet<SessionId>,
     info: HashMap<SessionId, SessionInfo>,
     report: HashSet<SessionId>,
+    ports: HashSet<SessionId>,
     /// `Notice` events sent and not yet taken.
     notices: usize,
 }
@@ -120,6 +126,12 @@ impl Coalescer {
     /// one.
     pub fn take_report(&self, id: SessionId) {
         lock(&self.0).report.remove(&id);
+    }
+
+    /// Call on receiving `Ports(id)`, before reading the ports: a later change queues a new
+    /// one.
+    pub fn take_ports(&self, id: SessionId) {
+        lock(&self.0).ports.remove(&id);
     }
 
     /// Call on receiving a `Notice`: frees its place in the queue.
@@ -150,9 +162,11 @@ impl Subscriber {
                             q.dirty.remove(id);
                             q.info.remove(id);
                             q.report.remove(id);
+                            q.ports.remove(id);
                             true
                         }
                         RegistryEvent::Report(id) => q.report.insert(*id),
+                        RegistryEvent::Ports(id) => q.ports.insert(*id),
                         RegistryEvent::Notice(..) => {
                             let room = q.notices < MAX_QUEUED_NOTICES;
                             if room {
@@ -386,6 +400,67 @@ impl Registry {
         self.get(id).map(|e| crate::report::current(&e))
     }
 
+    /// The session's listening ports as last polled; `None` for an unknown session.
+    pub fn ports(&self, id: SessionId) -> Option<Vec<u16>> {
+        self.get(id).map(|e| lock(&e.ports).clone())
+    }
+
+    /// Look up the listening TCP ports of every live session's processes (its session id's
+    /// members, `twenty2nd_agent::ports`) and broadcast `Ports` for each session whose set
+    /// changed. An exited session has none (its id no longer names its processes). Called by
+    /// the ticker every [`crate::server::PORTS_POLL`] while a client is connected; one pass
+    /// over the process table, no child process, never on a session thread.
+    pub fn poll_ports(&self) {
+        let live: Vec<(SessionId, Arc<Entry>)> = lock(&self.inner)
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, Arc::clone(e)))
+            .collect();
+        let leader = |e: &Entry| {
+            e.session
+                .exited()
+                .is_none()
+                .then(|| e.session.pid())
+                .flatten()
+                .filter(|&p| p > 1)
+        };
+        let leaders: Vec<i32> = live.iter().filter_map(|(_, e)| leader(e)).collect();
+        let mut found = twenty2nd_agent::ports::listening_ports(&leaders);
+        for (id, e) in live {
+            let ports = leader(&e)
+                .and_then(|p| found.remove(&p))
+                .unwrap_or_default();
+            let changed = {
+                let mut last = lock(&e.ports);
+                if *last == ports {
+                    false
+                } else {
+                    *last = ports;
+                    true
+                }
+            };
+            if changed {
+                self.broadcast_if_live(id, &e, vec![RegistryEvent::Ports(id)]);
+            }
+        }
+    }
+
+    /// The agent conversation the session runs, from its hooks (F1); `None` for none or an
+    /// unknown session.
+    pub fn resume(&self, id: SessionId) -> Option<twenty2nd_proto::ResumeRef> {
+        self.get(id).and_then(|e| crate::report::resume(&e))
+    }
+
+    /// The `DaemonMsg::Resume` to send after the session's `Report`, if any: none until a hook
+    /// has spoken for the session since this daemon started (`ResumeSlot::said`).
+    pub fn resume_msg(&self, id: SessionId) -> Option<twenty2nd_proto::DaemonMsg> {
+        let resume = crate::report::resume_said(&*self.get(id)?)?;
+        Some(twenty2nd_proto::DaemonMsg::Resume {
+            session: id,
+            resume,
+        })
+    }
+
     fn entry(&self, id: SessionId) -> anyhow::Result<Arc<Entry>> {
         self.get(id)
             .ok_or_else(|| anyhow!(twenty2nd_proto::no_such_session(id)))
@@ -481,6 +556,7 @@ impl Registry {
             last_info: Mutex::new(None),
             exit_logged: Mutex::new(false),
             report: Mutex::default(),
+            ports: Mutex::default(),
         })
     }
 
@@ -1661,5 +1737,59 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         reg.kill_then(id, move |ok| tx.send(ok).unwrap()).unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+
+    /// F6: a listener started by the session's shell (a child, not the leader) shows in
+    /// `ports` after a poll, with one `Ports` broadcast; polling again with no change sends
+    /// nothing; once it stops listening the set empties.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn poll_finds_a_child_listener_and_broadcasts_changes_once() {
+        let reg = Registry::new(1, null_probe_factory());
+        let (tx, rx) = mpsc::channel();
+        reg.subscribe(tx);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let id = reg
+            .spawn(
+                sh(&format!("nc -l 127.0.0.1 {port}; sleep 30")),
+                Size { cols: 80, rows: 24 },
+            )
+            .unwrap();
+        let ports_events = |rx: &mpsc::Receiver<RegistryEvent>| {
+            rx.try_iter()
+                .filter(|e| *e == RegistryEvent::Ports(id))
+                .count()
+        };
+        let start = Instant::now();
+        while reg.ports(id) != Some(vec![port]) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                reg.ports(id)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            reg.poll_ports();
+        }
+        assert_eq!(ports_events(&rx), 1);
+        reg.poll_ports();
+        assert_eq!(ports_events(&rx), 0, "no change, no event");
+        // A connection ends nc; the shell sleeps on without a listener.
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let start = Instant::now();
+        while reg.ports(id) != Some(Vec::new()) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                reg.ports(id)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            reg.poll_ports();
+        }
+        assert_eq!(ports_events(&rx), 1);
+        reg.kill(id).unwrap();
     }
 }

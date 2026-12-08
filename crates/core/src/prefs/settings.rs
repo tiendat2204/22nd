@@ -51,6 +51,15 @@ fn is_default_undo_close_secs(v: &u32) -> bool {
     *v == UNDO_CLOSE_DEFAULT
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// An on-by-default switch is not written while on.
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 pub type SharedSettings = Arc<Mutex<Settings>>;
 
 /// The scheme named by `value` (`TWENTY2ND_SCHEME`): `light`, `dark` or `auto`, any case;
@@ -166,6 +175,22 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// G3: what a ⌘-click on a link that opens another app (`file://`, `mailto:`) does (Rex's
+/// Settings > Terminal > Links, "Links that open apps"). Web links always open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinksOpenApps {
+    /// The dialog band asks first.
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+fn is_default_links_open_apps(v: &LinksOpenApps) -> bool {
+    *v == LinksOpenApps::default()
+}
+
 /// The window material (spec §9): Glass only where the spike passed (`glass::supported`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +254,36 @@ pub struct Settings {
     /// config while 22nd runs it. Not written while off, like `undo_close_secs`'s default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_hook: bool,
+    /// Copy on selection (gpui only; Rex's Terminal > Selection): finishing a mouse selection
+    /// copies it, as ⌘C does. Off by default and not written while off, like `codex_hook`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_on_select: bool,
+    /// Tabs in the sidebar (gpui only, with `Features::sidebar_tabs`; Rex B2): the selected
+    /// worktree lists its tabs under its row. On by default and not written while on.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sidebar_tabs: bool,
+    /// Program resume (F1, gpui only; Rex's default, on): after a daemon restart or a reboot,
+    /// a rebuilt pane that ran Claude Code or Codex resumes that conversation. On by default
+    /// and not written while on, so files saved before it existed round-trip unchanged.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub resume_agents: bool,
+    /// Quick Terminal (gpui only, with `Features::quick_terminal`; Rex's Quick Terminal, F5):
+    /// the global hotkey that shows and hides it, in gpui keystroke syntax ("ctrl-" and the
+    /// backtick key is the suggested ⌃`).
+    /// Empty: off, the default, and not written while empty. `settings.json` only (the
+    /// Settings window has no chord field yet).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quick_terminal_hotkey: String,
+    /// G3 (gpui only): ⌘-click on a `file://` or `mailto:` link asks first (the default),
+    /// always opens, or never opens. Not written at its default.
+    #[serde(default, skip_serializing_if = "is_default_links_open_apps")]
+    pub links_open_apps: LinksOpenApps,
+    /// Autobalance Splits (G8, gpui only, with `Features::autobalance_splits`; Rex's
+    /// Interface > Splits & Focus): a split or a pane close evens the tab's panes, keeping
+    /// dividers the owner dragged. Off by default (Rex's default is not documented) and not
+    /// written while off, like `copy_on_select`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autobalance_splits: bool,
     /// The file existed but could not be read: these are the defaults, and saving them would
     /// overwrite the owner's file, so the view does not save this run. Never written.
     #[serde(skip)]
@@ -269,6 +324,12 @@ impl Default for Settings {
             interface_style: InterfaceStyle::Classic,
             undo_close_secs: UNDO_CLOSE_DEFAULT,
             codex_hook: false,
+            copy_on_select: false,
+            sidebar_tabs: true,
+            resume_agents: true,
+            quick_terminal_hotkey: String::new(),
+            links_open_apps: LinksOpenApps::Ask,
+            autobalance_splits: false,
             unreadable: false,
             extra: Map::new(),
         }
@@ -409,6 +470,14 @@ impl Settings {
                     v.round().clamp(0.0, f64::from(UNDO_CLOSE_MAX)) as u32
                 }),
             codex_hook: take_as(&mut m, "codex_hook").unwrap_or(d.codex_hook),
+            copy_on_select: take_as(&mut m, "copy_on_select").unwrap_or(d.copy_on_select),
+            sidebar_tabs: take_as(&mut m, "sidebar_tabs").unwrap_or(d.sidebar_tabs),
+            resume_agents: take_as(&mut m, "resume_agents").unwrap_or(d.resume_agents),
+            quick_terminal_hotkey: take_as(&mut m, "quick_terminal_hotkey")
+                .unwrap_or(d.quick_terminal_hotkey),
+            links_open_apps: take_as(&mut m, "links_open_apps").unwrap_or(d.links_open_apps),
+            autobalance_splits: take_as(&mut m, "autobalance_splits")
+                .unwrap_or(d.autobalance_splits),
             unreadable: false,
             extra: Map::new(),
         };
@@ -436,6 +505,14 @@ impl Settings {
             let _ = std::fs::remove_file(&tmp);
         }
         written
+    }
+
+    /// The font size back to its default (G5 Reset Font Size); true when it changed.
+    pub fn reset_font_size(&mut self) -> bool {
+        let default = Settings::default().font_size;
+        let changed = self.font_size != default;
+        self.font_size = default;
+        changed
     }
 
     /// Change the terminal font size by `by` points within `FONT_MIN..=FONT_MAX`; false when
@@ -470,6 +547,9 @@ impl Settings {
             themes: pair(&self.dark_theme, &self.light_theme, self.tint_with_theme),
             app_icon: self.app_icon,
             interface_style: self.interface_style,
+            copy_on_select: self.copy_on_select,
+            sidebar_tabs: self.sidebar_tabs,
+            links_open_apps: self.links_open_apps,
         }
     }
 }
@@ -501,6 +581,12 @@ pub struct Prefs {
     pub themes: ThemePair,
     pub app_icon: AppIcon,
     pub interface_style: InterfaceStyle,
+    /// The terminal copies a finished mouse selection (gpui only).
+    pub copy_on_select: bool,
+    /// The selected worktree lists its tabs in the sidebar (gpui, `Features::sidebar_tabs`).
+    pub sidebar_tabs: bool,
+    /// G3: ⌘-click on a `file://` or `mailto:` link (gpui only).
+    pub links_open_apps: LinksOpenApps,
 }
 
 impl Prefs {
@@ -794,6 +880,16 @@ mod tests {
     }
 
     #[test]
+    fn reset_font_size_goes_back_to_the_default() {
+        let mut s = Settings::default();
+        assert!(!s.reset_font_size(), "already at the default");
+        s.font_size = 19.0;
+        assert!(s.reset_font_size());
+        assert_eq!(s.font_size, Settings::default().font_size);
+        assert_eq!(s.font_size, 14.0);
+    }
+
+    #[test]
     fn step_font_size_stops_at_the_limits() {
         let mut s = Settings::default();
         assert!(s.step_font_size(1.0));
@@ -928,6 +1024,223 @@ mod tests {
         Settings::default().save(dir.path()).unwrap();
         let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
         assert!(!text.contains("codex_hook"), "{text}");
+    }
+
+    #[test]
+    fn resume_agents_defaults_on_and_is_not_written_on() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(Settings::default().resume_agents);
+        assert!(
+            load(r#"{"version":1}"#).resume_agents,
+            "older files load it on"
+        );
+        assert!(!load(r#"{"resume_agents":false}"#).resume_agents);
+        assert!(
+            load(r#"{"resume_agents":"no"}"#).resume_agents,
+            "a wrong type keeps the default"
+        );
+        // Off is written and read back; on is not written at all.
+        let dir = tempdir();
+        let off = Settings {
+            resume_agents: false,
+            ..Settings::default()
+        };
+        off.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"resume_agents\": false"), "{text}");
+        assert_eq!(Settings::load(dir.path()), off);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("resume_agents"), "{text}");
+    }
+
+    #[test]
+    fn links_open_apps_defaults_to_ask_and_is_not_written_at_ask() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert_eq!(Settings::default().links_open_apps, LinksOpenApps::Ask);
+        assert_eq!(
+            Settings::default().prefs(None).links_open_apps,
+            LinksOpenApps::Ask
+        );
+        assert_eq!(
+            load(r#"{"version":1}"#).links_open_apps,
+            LinksOpenApps::Ask,
+            "older files load Ask"
+        );
+        for (json, want) in [
+            (r#"{"links_open_apps":"always"}"#, LinksOpenApps::Always),
+            (r#"{"links_open_apps":"never"}"#, LinksOpenApps::Never),
+            (r#"{"links_open_apps":"ask"}"#, LinksOpenApps::Ask),
+            // A wrong value or type keeps the default.
+            (r#"{"links_open_apps":"sometimes"}"#, LinksOpenApps::Ask),
+            (r#"{"links_open_apps":true}"#, LinksOpenApps::Ask),
+        ] {
+            let s = load(json);
+            assert_eq!(s.links_open_apps, want, "{json}");
+            assert_eq!(
+                s.prefs(None).links_open_apps,
+                want,
+                "the views read it in Prefs"
+            );
+            assert!(s.extra.is_empty(), "{json}: not kept as an unknown key");
+        }
+        // Always and Never are written and read back; Ask is not written at all.
+        let dir = tempdir();
+        for v in [LinksOpenApps::Always, LinksOpenApps::Never] {
+            let s = Settings {
+                links_open_apps: v,
+                ..Settings::default()
+            };
+            s.save(dir.path()).unwrap();
+            let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+            assert!(text.contains("\"links_open_apps\": \""), "{text}");
+            assert_eq!(Settings::load(dir.path()), s);
+        }
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("links_open_apps"), "{text}");
+    }
+
+    #[test]
+    fn copy_on_select_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(!Settings::default().copy_on_select);
+        assert!(!Settings::default().prefs(None).copy_on_select);
+        assert!(
+            !load(r#"{"version":1}"#).copy_on_select,
+            "older files load it off"
+        );
+        let on = load(r#"{"copy_on_select":true}"#);
+        assert!(on.copy_on_select);
+        assert!(on.prefs(None).copy_on_select, "the views read it in Prefs");
+        assert!(
+            !load(r#"{"copy_on_select":"yes"}"#).copy_on_select,
+            "a wrong type keeps the default"
+        );
+        // On is written and read back; off is not written at all.
+        let dir = tempdir();
+        let on = Settings {
+            copy_on_select: true,
+            ..Settings::default()
+        };
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"copy_on_select\": true"), "{text}");
+        assert_eq!(Settings::load(dir.path()), on);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("copy_on_select"), "{text}");
+    }
+
+    #[test]
+    fn autobalance_splits_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(!Settings::default().autobalance_splits);
+        assert!(
+            !load(r#"{"version":1}"#).autobalance_splits,
+            "older files load it off"
+        );
+        assert!(load(r#"{"autobalance_splits":true}"#).autobalance_splits);
+        assert!(
+            !load(r#"{"autobalance_splits":"yes"}"#).autobalance_splits,
+            "a wrong type keeps the default"
+        );
+        // On is written and read back; off is not written at all.
+        let dir = tempdir();
+        let on = Settings {
+            autobalance_splits: true,
+            ..Settings::default()
+        };
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"autobalance_splits\": true"), "{text}");
+        assert_eq!(Settings::load(dir.path()), on);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("autobalance_splits"), "{text}");
+    }
+
+    #[test]
+    fn sidebar_tabs_defaults_on_and_is_not_written_on() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert!(Settings::default().sidebar_tabs);
+        assert!(Settings::default().prefs(None).sidebar_tabs);
+        assert!(
+            load(r#"{"version":1}"#).sidebar_tabs,
+            "older files load it on"
+        );
+        assert!(!load(r#"{"sidebar_tabs":false}"#).sidebar_tabs);
+        let s = load(r#"{"sidebar_tabs":"no","later_key":1}"#);
+        assert!(s.sidebar_tabs, "a wrong type keeps the default");
+        assert_eq!(s.extra["later_key"], 1, "unknown keys are kept");
+        // Off is written and read back; on is not written at all.
+        let dir = tempdir();
+        let off = Settings {
+            sidebar_tabs: false,
+            ..Settings::default()
+        };
+        off.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(text.contains("\"sidebar_tabs\": false"), "{text}");
+        let back = Settings::load(dir.path());
+        assert!(!back.sidebar_tabs);
+        assert!(!back.prefs(None).sidebar_tabs);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("sidebar_tabs"), "{text}");
+    }
+
+    /// F5: the Quick Terminal's global hotkey. Empty (off) by default and not written while
+    /// empty; any string loads (the gpui app validates it when it registers the hotkey).
+    #[test]
+    fn quick_terminal_hotkey_defaults_off_and_is_not_written_off() {
+        let load = |json: &str| {
+            let dir = tempdir();
+            std::fs::write(Settings::path(dir.path()), json).unwrap();
+            Settings::load(dir.path())
+        };
+        assert_eq!(Settings::default().quick_terminal_hotkey, "");
+        assert_eq!(load(r#"{"version":1}"#).quick_terminal_hotkey, "");
+        let on = load(r#"{"quick_terminal_hotkey":"ctrl-`"}"#);
+        assert_eq!(on.quick_terminal_hotkey, "ctrl-`");
+        let s = load(r#"{"quick_terminal_hotkey":7,"later_key":1}"#);
+        assert_eq!(
+            s.quick_terminal_hotkey, "",
+            "a wrong type keeps the default"
+        );
+        assert_eq!(s.extra["later_key"], 1, "unknown keys are kept");
+        // Set is written and read back; empty is not written at all.
+        let dir = tempdir();
+        on.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(
+            text.contains("\"quick_terminal_hotkey\": \"ctrl-`\""),
+            "{text}"
+        );
+        assert_eq!(Settings::load(dir.path()), on);
+        Settings::default().save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert!(!text.contains("quick_terminal_hotkey"), "{text}");
     }
 
     #[test]
