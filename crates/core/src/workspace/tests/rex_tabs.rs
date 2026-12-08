@@ -27,6 +27,7 @@ use crate::workspace::rex_tabs::flatten_layout;
 
 const APP: &str = "/r/app";
 const APP_X: &str = "/r/app-x";
+const APP_Y: &str = "/r/app-y";
 
 fn rex() -> Features {
     Features {
@@ -78,6 +79,41 @@ fn app_then_app_x(r: &mut Rig) -> PaneId {
     r.tick();
     assert_eq!(selected(r), Path::new(APP_X));
     first
+}
+
+/// Started over three worktrees (`/r/app` with its shell, `/r/app-x`, `/r/app-y`) with `f`
+/// on and ticked once.
+fn three_worktrees(f: Features) -> Rig {
+    let ws = Arc::new(twenty2nd_client::MemoryWorkspace::new(vec![(
+        twenty2nd_client::Repo {
+            name: "app".into(),
+            root: APP.into(),
+            kind: twenty2nd_client::RepoKind::Git,
+        },
+        vec![
+            worktree(APP, "main", true),
+            worktree(APP_X, "x", false),
+            worktree(APP_Y, "y", false),
+        ],
+    )]));
+    let mut r = Rig::on(ws);
+    r.core.set_features(f);
+    r.tick();
+    r
+}
+
+/// A (`/r/app`), then B (`/r/app-x`), then C (`/r/app-y`), each with one tab, then Navigate
+/// Back to B. Returns C's pane.
+fn a_b_c_then_back(r: &mut Rig) -> PaneId {
+    r.select(APP_X);
+    r.tick();
+    r.select(APP_Y);
+    r.tick();
+    let c = focused(r);
+    r.core.navigate(-1);
+    r.tick();
+    assert_eq!(selected(r), Path::new(APP_X));
+    c
 }
 
 #[test]
@@ -385,4 +421,85 @@ fn the_sidebar_layout_makes_no_new_group() {
     set_position(&mut r, TabBarPosition::Above);
     r.command(Command::SplitGroupRight);
     assert_eq!(r.wt().group_count(), 2);
+}
+
+/// The fallback is the tab viewed last (most recently used), not the back/forward cursor's
+/// older spot: A, B, C, Navigate Back to B, close B: C, viewed just before B.
+#[test]
+fn closing_after_navigating_back_lands_on_the_tab_viewed_last() {
+    let mut r = three_worktrees(rex());
+    let c = a_b_c_then_back(&mut r);
+    close_pane(&mut r);
+    assert_eq!(selected(&r), Path::new(APP_Y));
+    assert_eq!(focused(&r), c);
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_Y), "it stays there");
+}
+
+/// A tab whose recorded pane went is still the tab viewed before: B's split tab lost the pane
+/// the history recorded (its other pane was never recorded) while C was selected; closing
+/// C lands on B's surviving pane, not on A.
+#[test]
+fn a_tab_whose_recorded_pane_went_is_still_the_fallback() {
+    let mut r = three_worktrees(rex());
+    r.select(APP_X);
+    r.tick();
+    let recorded = focused(&r);
+    // No tick: the history never records the new pane.
+    r.run(Command::SplitRight);
+    let fresh = focused(&r);
+    assert_ne!(fresh, recorded);
+    r.select(APP_Y);
+    r.tick();
+    let session = r.core.layout.worktrees[Path::new(APP_X)]
+        .tabs()
+        .flat_map(|t| t.leaves())
+        .find(|(p, _)| *p == recorded)
+        .map(|(_, s)| s)
+        .expect("the recorded pane");
+    lock(&r.backend.infos).remove(&session);
+    r.until(|c| {
+        c.layout.worktrees[Path::new(APP_X)]
+            .locate_pane(recorded)
+            .is_none()
+    });
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_Y));
+    close_pane(&mut r);
+    assert_eq!(selected(&r), Path::new(APP_X));
+    assert_eq!(focused(&r), fresh);
+}
+
+/// ⇧⌘T after the most-recently-used fallback still reopens the closed tab and selects it.
+#[test]
+fn undo_close_after_the_mru_fallback_restores_the_tab() {
+    let mut r = three_worktrees(Features {
+        undo_close: true,
+        ..rex()
+    });
+    a_b_c_then_back(&mut r);
+    let closed = r.tab_sessions();
+    close_pane(&mut r);
+    assert_eq!(selected(&r), Path::new(APP_Y));
+    r.run(Command::UndoClose);
+    r.until(|c| !c.undo.busy());
+    r.settle();
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_X));
+    assert_eq!(r.tab_sessions(), closed, "the same session is back");
+    r.tick();
+    assert_eq!(selected(&r), Path::new(APP_X), "no fallback after the undo");
+}
+
+/// egui unchanged: without Rex tabs the same steps leave the emptied worktree selected.
+#[test]
+fn without_rex_tabs_navigating_back_then_closing_stays() {
+    let mut r = three_worktrees(Features {
+        focus_history: true,
+        ..Features::NONE
+    });
+    a_b_c_then_back(&mut r);
+    close_pane(&mut r);
+    assert_eq!(selected(&r), Path::new(APP_X));
+    assert!(!r.core.layout.worktrees.contains_key(Path::new(APP_X)));
 }

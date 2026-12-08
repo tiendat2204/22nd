@@ -117,6 +117,77 @@ impl FocusHistory {
     }
 }
 
+/// How many tabs the most-recently-used list keeps; the least recent fall off.
+pub const MRU_CAP: usize = 64;
+
+/// One tab in the most-recently-used list: its worktree and its panes as last seen. Tabs have
+/// no id, but a pane is in one tab only, so an entry follows its tab while any of these panes
+/// is still in it ([`TabMru::refresh`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabVisit {
+    pub worktree: PathBuf,
+    pub panes: Vec<PaneId>,
+}
+
+/// The tabs focus was on, most recent first, one entry per tab. Unlike [`FocusHistory`] it
+/// has no cursor: Navigate Back / Forward are visits like any other. Rex tabs' close
+/// fallback lands on the newest entry still open.
+#[derive(Debug, Default)]
+pub struct TabMru {
+    visits: Vec<TabVisit>,
+}
+
+impl TabMru {
+    pub fn len(&self) -> usize {
+        self.visits.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.visits.is_empty()
+    }
+
+    /// Most recent first.
+    pub fn iter(&self) -> impl Iterator<Item = &TabVisit> {
+        self.visits.iter()
+    }
+
+    /// Focus is on `v` now: it moves to the front. Older entries lose the panes it holds (a
+    /// pane moved into it), and an entry left without panes goes.
+    pub fn visit(&mut self, v: TabVisit) {
+        if self.visits.first() == Some(&v) {
+            return;
+        }
+        for e in self.visits.iter_mut().filter(|e| e.worktree == v.worktree) {
+            e.panes.retain(|p| !v.panes.contains(p));
+        }
+        self.visits.retain(|e| !e.panes.is_empty());
+        self.visits.insert(0, v);
+        self.visits.truncate(MRU_CAP);
+    }
+
+    /// Follow each entry's tab: `now` gives the panes of the tab that holds any of an entry's
+    /// panes today, `None` when it is closed (the entry goes). Entries that now name one tab
+    /// keep the most recent.
+    pub fn refresh(&mut self, now: &dyn Fn(&TabVisit) -> Option<Vec<PaneId>>) {
+        let mut kept: Vec<TabVisit> = Vec::with_capacity(self.visits.len());
+        for e in std::mem::take(&mut self.visits) {
+            let Some(panes) = now(&e) else {
+                continue;
+            };
+            let dup = kept
+                .iter()
+                .any(|k| k.worktree == e.worktree && k.panes.iter().any(|p| panes.contains(p)));
+            if !dup {
+                kept.push(TabVisit {
+                    worktree: e.worktree,
+                    panes,
+                });
+            }
+        }
+        self.visits = kept;
+    }
+}
+
 /// Ticks between prunes of dead spots (correctness does not need it; it only bounds memory
 /// held by spots of long-closed panes, and the cap does that too).
 const PRUNE_EVERY: u32 = 64;
@@ -125,6 +196,8 @@ const PRUNE_EVERY: u32 = 64;
 #[derive(Debug, Default)]
 pub struct FocusTrack {
     pub history: FocusHistory,
+    /// The tabs focus was on, most recent first (Rex tabs only; see `rex_tabs`).
+    pub tabs: TabMru,
     ticks: u32,
 }
 
@@ -156,6 +229,7 @@ impl WorkspaceCore {
         if let Some(spot) = self.focus_spot() {
             self.focus_track.history.visit(spot);
         }
+        self.track_tab();
         self.focus_track.ticks += 1;
         if self.focus_track.ticks >= PRUNE_EVERY {
             self.focus_track.ticks = 0;
@@ -207,6 +281,36 @@ impl WorkspaceCore {
         if let Some(actual) = self.focus_spot() {
             self.focus_track.history.visit(actual);
         }
+        self.track_tab();
+    }
+
+    /// The panes of the tab that holds any of `v`'s panes now; `None` when there is none.
+    pub(crate) fn tab_panes_now(&self, v: &TabVisit) -> Option<Vec<PaneId>> {
+        let wt = self.layout.worktrees.get(&v.worktree)?;
+        let (group, i) = v.panes.iter().find_map(|p| wt.locate_pane(*p))?;
+        let tab = wt.group(group)?.tabs.get(i)?;
+        Some(tab.leaves().into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// Rex tabs: bring the MRU entries up to date with their tabs (closed tabs go) and record
+    /// the focused tab. Not while the epoch is pending (the layout is being rebuilt).
+    fn track_tab(&mut self) {
+        if !self.features.rex_tabs || self.epoch_pending {
+            return;
+        }
+        let mut tabs = std::mem::take(&mut self.focus_track.tabs);
+        tabs.refresh(&|v| self.tab_panes_now(v));
+        let now = self.layout.selected.as_ref().and_then(|sel| {
+            let tab = self.layout.worktrees.get(sel)?.active_tab()?;
+            Some(TabVisit {
+                worktree: sel.clone(),
+                panes: tab.leaves().into_iter().map(|(p, _)| p).collect(),
+            })
+        });
+        if let Some(v) = now {
+            tabs.visit(v);
+        }
+        self.focus_track.tabs = tabs;
     }
 
     /// Scroll the focused terminal to the previous (`-1`) or next (`1`) prompt. Send-only:
@@ -369,5 +473,80 @@ mod tests {
             last = Some(s);
         }
         assert_eq!(last, Some(spot(4)));
+    }
+
+    fn tab(wt: &str, panes: &[u64]) -> TabVisit {
+        TabVisit {
+            worktree: PathBuf::from(wt),
+            panes: panes.iter().map(|&n| PaneId(n)).collect(),
+        }
+    }
+
+    fn mru(m: &TabMru) -> Vec<TabVisit> {
+        m.iter().cloned().collect()
+    }
+
+    #[test]
+    fn mru_moves_a_revisited_tab_to_the_front() {
+        let mut m = TabMru::default();
+        m.visit(tab("/a", &[1]));
+        m.visit(tab("/b", &[2]));
+        m.visit(tab("/c", &[3]));
+        m.visit(tab("/b", &[2]));
+        m.visit(tab("/b", &[2]));
+        assert_eq!(
+            mru(&m),
+            vec![tab("/b", &[2]), tab("/c", &[3]), tab("/a", &[1])]
+        );
+        // The same tab grown (a split) replaces its entry; a pane moved into another tab
+        // leaves its old entry, and an entry left empty goes.
+        m.visit(tab("/a", &[1, 4]));
+        assert_eq!(m.len(), 3);
+        m.visit(tab("/a", &[5, 1]));
+        assert_eq!(
+            mru(&m),
+            vec![
+                tab("/a", &[5, 1]),
+                tab("/a", &[4]),
+                tab("/b", &[2]),
+                tab("/c", &[3])
+            ]
+        );
+    }
+
+    #[test]
+    fn mru_refresh_follows_tabs_and_drops_closed_ones() {
+        let mut m = TabMru::default();
+        m.visit(tab("/a", &[1]));
+        m.visit(tab("/b", &[2]));
+        m.visit(tab("/b", &[3]));
+        // Pane 1 split (1, 6), then 1 went: the entry follows to 6. Tab 2 closed.
+        m.refresh(&|v: &TabVisit| match v.panes[0].0 {
+            1 => Some(vec![PaneId(6)]),
+            2 => None,
+            _ => Some(v.panes.clone()),
+        });
+        assert_eq!(mru(&m), vec![tab("/b", &[3]), tab("/a", &[6])]);
+        m.refresh(&|_: &TabVisit| Some(vec![PaneId(9)]));
+        assert_eq!(m.len(), 2, "same pane, other worktrees: two tabs");
+        // Two tabs of one worktree now one (a pane of each in it): the newer entry stays.
+        let mut m = TabMru::default();
+        m.visit(tab("/b", &[2]));
+        m.visit(tab("/b", &[3]));
+        m.refresh(&|_: &TabVisit| Some(vec![PaneId(2), PaneId(3)]));
+        assert_eq!(mru(&m), vec![tab("/b", &[2, 3])]);
+        m.refresh(&|_: &TabVisit| None);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn mru_cap_drops_the_least_recent() {
+        let mut m = TabMru::default();
+        for n in 0..(MRU_CAP as u64 + 5) {
+            m.visit(tab("/a", &[n]));
+        }
+        assert_eq!(m.len(), MRU_CAP);
+        assert_eq!(mru(&m)[0], tab("/a", &[MRU_CAP as u64 + 4]));
+        assert_eq!(mru(&m)[MRU_CAP - 1], tab("/a", &[5]));
     }
 }

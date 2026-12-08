@@ -9,9 +9,11 @@
 //!   makes no group (`drop_tab`). Above and Below keep their groups: their bars show them.
 //! - **The last tab.** ⌘W closes the focused pane, a tab goes with its last pane (as before).
 //!   When the selected worktree's last tab goes, the selection jumps back to the tab viewed
-//!   before it (the R7 focus history), as Rex jumps to the previously viewed session. The
-//!   worktree stays (it is a git checkout): its sidebar header keeps zero rows. ⇧⌘T (Undo
-//!   Close) brings the tab back and selects it again (`finish_unpark` → `focus_tab`).
+//!   before it, as Rex jumps to the previously viewed session: the most recently used open
+//!   tab (`TabMru` in the R7 focus history, which counts Navigate Back / Forward as visits
+//!   and follows a tab while any of its panes is left), on its focused pane. The worktree
+//!   stays (it is a git checkout): its sidebar header keeps zero rows. ⇧⌘T (Undo Close)
+//!   brings the tab back and selects it again (`finish_unpark` → `focus_tab`).
 //! - **Close a worktree's tabs** (Rex's "Close" on a session header):
 //!   [`WorkspaceCore::request_close_worktree_tabs`] closes them all (asking first when agents
 //!   run, each tab parked for ⇧⌘T), and never deletes the worktree.
@@ -111,7 +113,7 @@ impl WorkspaceCore {
         if let Some(sel) = sel.filter(|s| self.has_tabs(s)) {
             // Its worktree still has tabs (or the selection moved on meanwhile): stay there,
             // on the tab viewed before in it, else on the neighbour the close left active.
-            return lost == Some(sel.as_path()) && self.jump_back(|s| s.worktree == sel);
+            return lost == Some(sel.as_path()) && self.jump_back(|w| w == sel);
         }
         if self.jump_back(|_| true) {
             return true;
@@ -138,12 +140,22 @@ impl WorkspaceCore {
         }
     }
 
-    /// Land on the newest spot before the current one in the focus history that `want`
-    /// accepts and that is still open. False (nothing moved) when there is none.
-    fn jump_back(&mut self, want: impl Fn(&FocusSpot) -> bool) -> bool {
-        let mut history = std::mem::take(&mut self.focus_track.history);
-        let target = history.back(&|s| want(s) && self.spot_alive(s));
-        self.focus_track.history = history;
+    /// Land on the most recently used tab (the focus history's MRU list, not its back /
+    /// forward cursor) whose worktree `want` accepts and that is still open, on its focused
+    /// pane. The lost tab is closed, so it never matches. False (nothing moved) when none.
+    fn jump_back(&mut self, want: impl Fn(&Path) -> bool) -> bool {
+        let target = self.focus_track.tabs.iter().find_map(|v| {
+            if !want(&v.worktree) {
+                return None;
+            }
+            let wt = self.layout.worktrees.get(&v.worktree)?;
+            let (group, i) = v.panes.iter().find_map(|p| wt.locate_pane(*p))?;
+            let pane = wt.group(group)?.tabs.get(i)?.focused;
+            Some(FocusSpot {
+                worktree: v.worktree.clone(),
+                pane,
+            })
+        });
         match target {
             Some(spot) => {
                 self.land_on(&spot);
