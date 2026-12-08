@@ -367,6 +367,16 @@ impl Backend for ScopedLink {
         self.link.inner.client().scoped(self.epoch).unpark(id)
     }
 
+    /// Only ids of this epoch: asked of a client on it, and refused once it moved meanwhile.
+    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        let client = self.link.inner.client();
+        let ids = client.scoped(self.epoch).parked_sessions(tag)?;
+        if !self.on_epoch(&client) || !Arc::ptr_eq(&client, &self.link.inner.client()) {
+            bail!("the daemon changed while listing parked sessions");
+        }
+        Ok(ids)
+    }
+
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {
         self.link
             .inner
@@ -475,6 +485,10 @@ impl Backend for DaemonLink {
 
     fn unpark(&self, id: SessionId) -> anyhow::Result<()> {
         self.inner.client().unpark(id)
+    }
+
+    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        self.inner.client().parked_sessions(tag)
     }
 
     fn jump_prompt(&self, id: SessionId, dir: i8) -> bool {

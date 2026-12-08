@@ -511,6 +511,54 @@ fn kill_ack_waits_for_a_hup_ignoring_child() {
     );
 }
 
+/// A worktree deleted after the app that parked its pane quit (and a new one started within
+/// the park's TTL): the new app asks the daemon for that worktree's parked sessions (`List`
+/// leaves them out), kills them, and the process is gone. Another worktree's parked session
+/// is neither listed nor killed.
+#[test]
+fn parked_session_of_a_quit_app_is_listed_by_tag_and_killed() {
+    let (dir, paths) = temp_home();
+    let daemons = DaemonPids::default();
+    let tagged = |tag: &str, file: &Path| SpawnSpec {
+        tag: tag.into(),
+        ..sh(&format!("echo $$ > '{}'; exec sleep 1000", file.display()))
+    };
+    let read_pid = |f: &Path| -> u32 {
+        wait_until("pid file", TIMEOUT, || {
+            std::fs::read_to_string(f).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
+        });
+        std::fs::read_to_string(f).unwrap().trim().parse().unwrap()
+    };
+    let (fx, fy) = (dir.path().join("x"), dir.path().join("y"));
+    let first = DaemonClient::connect_or_launch(&paths, exe()).expect("launch");
+    daemons.add(first.daemon_pid());
+    let x = first.spawn(tagged("/r/app-x", &fx), SIZE).unwrap();
+    let y = first.spawn(tagged("/r/app-y", &fy), SIZE).unwrap();
+    let (px, py) = (read_pid(&fx), read_pid(&fy));
+    first.park(x, Duration::from_secs(600)).expect("park x");
+    first.park(y, Duration::from_secs(600)).expect("park y");
+    // The app quits; its undo stack goes with it.
+    drop(first);
+
+    let second = DaemonClient::connect(&paths).expect("connect");
+    assert!(
+        second.sessions().unwrap().is_empty(),
+        "parked are not listed"
+    );
+    assert_eq!(second.parked_sessions("/r/app-x").unwrap(), vec![x]);
+    assert_eq!(second.parked_sessions("/r/app-y").unwrap(), vec![y]);
+    assert!(second.parked_sessions("/r/app").unwrap().is_empty());
+    second.kill(x).expect("kill parked x");
+    assert!(!pid_alive(px), "the parked process outlived the kill");
+    assert!(second.parked_sessions("/r/app-x").unwrap().is_empty());
+    assert!(
+        pid_alive(py),
+        "another worktree's parked session was touched"
+    );
+    second.kill(y).expect("kill parked y");
+    assert!(!pid_alive(py));
+}
+
 /// The mirror carries the daemon's rows-scrolled count (protocol 6), also when output moved
 /// only the count: scrolled back to the top of a full scrollback of identical rows, the cells
 /// and offset shown stay while rows land below. Find refreshes its hits on that count.

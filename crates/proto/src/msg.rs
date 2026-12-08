@@ -59,8 +59,9 @@ pub use crate::hook::{HookReportBody, HookToken};
 ///    `Error`), `ClientMsg::JumpPrompt`, and `DaemonMsg::Report` / `Notice` (program status,
 ///    cwd and terminal notifications), and `ClientMsg::HookReport` (a first frame in place of
 ///    `Hello`, from an agent hook), `DaemonMsg::Ports` (listening ports, the ports chip),
-///    and `DaemonMsg::Resume` (the session's agent conversation, F1). Nothing reachable from
-///    `HandoffMsg` changed.
+///    `DaemonMsg::Resume` (the session's agent conversation, F1), and `ClientMsg::ListParked`
+///    (answered by `DaemonMsg::ParkedList`: a deleted worktree's parked sessions). Nothing
+///    reachable from `HandoffMsg` changed.
 pub const PROTOCOL_VERSION: u32 = 7;
 /// Version of the daemon-to-daemon takeover (`HandoffMsg` and the frozen state format).
 ///
@@ -253,6 +254,16 @@ pub enum ClientMsg {
         token: HookToken,
         report: HookReportBody,
     },
+    /// Which sessions tagged `tag` are parked (Undo Close), by any client, including an app run
+    /// that has since quit: `List` leaves them out, so deleting a worktree asks for these to
+    /// stop them too. Sessions whose park is already being killed are included (a kill of one
+    /// waits for that kill). Answered by `DaemonMsg::ParkedList`. Appended in 7: a daemon built
+    /// before it cannot decode it and closes the connection, so a client treats a lost
+    /// connection or any `Error` as "unknown" and goes on without it.
+    ListParked {
+        req: u32,
+        tag: String,
+    },
 }
 
 /// Daemon → app. Variant order is wire format (see module docs).
@@ -352,6 +363,11 @@ pub enum DaemonMsg {
     Resume {
         session: SessionId,
         resume: Option<crate::ResumeRef>,
+    },
+    /// Answer to `ListParked`: the parked sessions with that tag, ascending. Appended in 7.
+    ParkedList {
+        req: u32,
+        sessions: Vec<SessionId>,
     },
 }
 
@@ -514,6 +530,11 @@ impl fmt::Debug for ClientMsg {
                 .debug_struct("HookReport")
                 .field("token", token)
                 .field("report", report)
+                .finish(),
+            ClientMsg::ListParked { req, tag } => f
+                .debug_struct("ListParked")
+                .field("req", req)
+                .field("tag", tag)
                 .finish(),
         }
     }

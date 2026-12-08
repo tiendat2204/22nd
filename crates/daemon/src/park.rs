@@ -300,6 +300,52 @@ mod tests {
         reg.kill(id).unwrap();
     }
 
+    fn sh_in(script: &str, tag: &str) -> SpawnSpec {
+        SpawnSpec {
+            tag: tag.into(),
+            ..sh(script)
+        }
+    }
+
+    /// A deleted worktree's parked sessions: those with its tag, never another tag's, never a
+    /// live one; one whose park is being killed is still listed (a kill of it waits).
+    #[test]
+    fn parked_with_tag_lists_only_that_tag() {
+        let reg = Registry::new(1, null_probe_factory());
+        let a = reg.spawn(sh_in("sleep 1000", "/r/x"), SIZE).unwrap();
+        let b = reg.spawn(sh_in("sleep 1000", "/r/x"), SIZE).unwrap();
+        let live = reg.spawn(sh_in("sleep 1000", "/r/x"), SIZE).unwrap();
+        let other = reg.spawn(sh_in("sleep 1000", "/r/y"), SIZE).unwrap();
+        // A tag that only starts like this one is another worktree.
+        let prefix = reg.spawn(sh_in("sleep 1000", "/r/x-2"), SIZE).unwrap();
+        assert!(reg.parked_with_tag("/r/x").is_empty(), "nothing parked yet");
+        for id in [b, a, other, prefix] {
+            reg.park(id, Duration::from_secs(30)).unwrap();
+        }
+        assert_eq!(reg.parked_with_tag("/r/x"), vec![a, b]);
+        assert_eq!(reg.parked_with_tag("/r/y"), vec![other]);
+        assert_eq!(reg.parked_with_tag("/r/z"), Vec::<SessionId>::new());
+        // Parked sessions stay out of `list`.
+        let ids: Vec<SessionId> = reg.list().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![live]);
+        // Killing them: gone from the answer once the kill is confirmed.
+        let (tx, rx) = std::sync::mpsc::channel();
+        for id in [a, b] {
+            let tx = tx.clone();
+            reg.kill_then(id, move |ok| tx.send((id, ok)).unwrap())
+                .unwrap();
+        }
+        let mut done: Vec<(SessionId, bool)> = (0..2)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        done.sort_unstable();
+        assert_eq!(done, vec![(a, true), (b, true)]);
+        assert!(reg.parked_with_tag("/r/x").is_empty());
+        for id in [live, other, prefix] {
+            reg.kill(id).unwrap();
+        }
+    }
+
     #[test]
     fn list_hides_parked() {
         let reg = Registry::new(1, null_probe_factory());

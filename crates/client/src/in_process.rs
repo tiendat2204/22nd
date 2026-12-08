@@ -410,6 +410,18 @@ impl Backend for InProcessBackend {
         }
     }
 
+    /// As the daemon's `ListParked`: parked sessions with exactly this tag, ascending. Parked
+    /// sessions die with the app, so these are always this run's.
+    fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        Ok(self
+            .inner()
+            .parked
+            .iter()
+            .filter(|(_, (e, ..))| e.tag == tag)
+            .map(|(id, _)| *id)
+            .collect())
+    }
+
     fn scrolled_rows(&self, id: SessionId) -> Option<u32> {
         Some(self.get(id)?.session.scrolled_rows() as u32)
     }
@@ -762,6 +774,33 @@ mod tests {
         b.park(id, Duration::from_secs(30)).unwrap();
         b.kill(id).unwrap();
         assert!(b.unpark(id).unwrap_err().is::<NoSuchSession>());
+    }
+
+    /// As the daemon's `ListParked`: only parked sessions, only with that exact tag; a kill
+    /// takes one out.
+    #[test]
+    fn in_process_lists_parked_by_tag() {
+        let b = InProcessBackend::new();
+        let size = Size { cols: 80, rows: 24 };
+        let tagged = |tag: &str| SpawnSpec {
+            tag: tag.into(),
+            ..sleeper()
+        };
+        let x1 = b.spawn(tagged("/r/x"), size).unwrap();
+        let x2 = b.spawn(tagged("/r/x"), size).unwrap();
+        let live = b.spawn(tagged("/r/x"), size).unwrap();
+        let y = b.spawn(tagged("/r/y"), size).unwrap();
+        for id in [x2, x1, y] {
+            b.park(id, Duration::from_secs(30)).unwrap();
+        }
+        assert_eq!(b.parked_sessions("/r/x").unwrap(), vec![x1, x2]);
+        assert_eq!(b.parked_sessions("/r/y").unwrap(), vec![y]);
+        assert!(b.parked_sessions("/r/x-2").unwrap().is_empty());
+        b.kill(x1).unwrap();
+        assert_eq!(b.parked_sessions("/r/x").unwrap(), vec![x2]);
+        for id in [x2, live, y] {
+            b.kill(id).unwrap();
+        }
     }
 
     #[test]

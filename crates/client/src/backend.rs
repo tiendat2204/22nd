@@ -139,6 +139,15 @@ pub trait Backend: Send + Sync {
     fn unpark(&self, _id: SessionId) -> anyhow::Result<()> {
         Err(anyhow!("parking sessions is not supported by this backend"))
     }
+    /// The sessions tagged `tag` kept parked for Undo Close, also by an earlier app run
+    /// ([`sessions`](Self::sessions) leaves them out): deleting a worktree stops these too.
+    /// Blocks for the answer: never call it on the UI thread. `Err` when unsupported or not
+    /// answered (an older daemon); the caller then goes on without them.
+    fn parked_sessions(&self, _tag: &str) -> anyhow::Result<Vec<SessionId>> {
+        Err(anyhow!(
+            "listing parked sessions is not supported by this backend"
+        ))
+    }
     /// Scroll to the previous (`dir < 0`) or next shell prompt. `true` when asked (daemon) or
     /// moved (in process); `false` when unsupported.
     fn jump_prompt(&self, _id: SessionId, _dir: i8) -> bool {
