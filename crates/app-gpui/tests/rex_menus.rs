@@ -694,3 +694,30 @@ fn a_long_move_to_worktree_submenu_fits_the_window() {
     );
     assert!(f32::from(sub.bottom()) <= 600.0, "inside the window");
 }
+
+/// Codex: scrolling a long submenu with the pointer resting on a highlighted row is not pulled
+/// back to that row on the next frame.
+#[test]
+fn scrolling_a_long_submenu_is_not_pulled_back_to_the_highlight() {
+    let mut h = Harness::new();
+    let mut l = list();
+    for i in 0..40 {
+        l.sections.push(section(&format!("wt{i}"), vec![]));
+    }
+    let (_host, _log) = mount(&mut h, l);
+    h.resize(900.0, 600.0);
+    right_click_on(&mut h, "side-tab:0:1");
+    h.click_on("side-menu:Move to Worktree");
+    hover_on(&mut h, "side-menu:feat");
+    let before = h.bounds_of("side-menu:feat");
+    let (x, y) = centre(before);
+    h.scroll_wheel(x, y, -400.0);
+    h.run_until_idle();
+    let after = h.bounds_of("side-menu:feat");
+    assert!(
+        f32::from(after.top()) < f32::from(before.top()) - 100.0,
+        "the list scrolled and stayed: {:?} -> {:?}",
+        before.top(),
+        after.top()
+    );
+}

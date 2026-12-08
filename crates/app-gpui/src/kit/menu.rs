@@ -162,6 +162,9 @@ pub struct MenuSlot<A> {
     /// The submenu's scroll: a long one (Move to Worktree ›) is capped to the window and
     /// scrolls, keeping the keyboard's row in view.
     sub_scroll: ScrollHandle,
+    /// The row last scrolled into view: a frame asks again only when the highlight moved, so
+    /// the user's own scrolling is never pulled back to it.
+    sub_scrolled: Rc<Cell<Option<usize>>>,
 }
 
 impl<A> Clone for MenuSlot<A> {
@@ -172,6 +175,7 @@ impl<A> Clone for MenuSlot<A> {
             rows: Rc::clone(&self.rows),
             sub_bounds: Rc::clone(&self.sub_bounds),
             sub_scroll: self.sub_scroll.clone(),
+            sub_scrolled: Rc::clone(&self.sub_scrolled),
         }
     }
 }
@@ -184,6 +188,7 @@ impl<A> Default for MenuSlot<A> {
             rows: Rc::default(),
             sub_bounds: Rc::default(),
             sub_scroll: ScrollHandle::new(),
+            sub_scrolled: Rc::default(),
         }
     }
 }
@@ -482,6 +487,7 @@ impl<A: Clone + 'static> MenuSlot<A> {
         });
         if sub_el.is_none() {
             self.sub_bounds.set(None);
+            self.sub_scrolled.set(None);
         }
         Some(div().child(menu).children(sub_el).into_any_element())
     }
@@ -498,10 +504,12 @@ impl<A: Clone + 'static> MenuSlot<A> {
         view: EntityId,
     ) -> AnyElement {
         let theme = t();
-        // The keyboard's (or pointer's) row stays in view in a scrolled submenu: one child
+        // A newly highlighted row (keyboard or pointer) is scrolled into view once: one child
         // per entry, separators included, so `j` is the child index.
-        if let Some(j) = hi {
-            self.sub_scroll.scroll_to_item(j);
+        if hi != self.sub_scrolled.replace(hi) {
+            if let Some(j) = hi {
+                self.sub_scroll.scroll_to_item(j);
+            }
         }
         let rows = entries.iter().enumerate().map(|(j, e)| {
             let Entry::Item(item) = e else {
