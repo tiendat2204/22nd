@@ -961,6 +961,75 @@ fn debug_redacts_hook_token() {
     }
 }
 
+/// The req-first rule (module docs): every `ClientMsg` from index 18 on carries its `req` as
+/// the varint right after the variant index, so an older daemon can answer it with
+/// `Error { req }`. The match is exhaustive: a new variant does not compile until it is listed
+/// here with its index and req, and the highest index + 1 must be `CLIENT_MSG_VARIANTS`.
+#[test]
+fn appended_client_msgs_carry_req_first() {
+    use twenty2nd_proto::CLIENT_MSG_VARIANTS;
+    // (index, req) by variant.
+    let expected = |m: &ClientMsg| -> (u32, Option<u32>) {
+        match m {
+            ClientMsg::Hello { .. } => (0, None),
+            ClientMsg::Takeover { .. } => (1, None),
+            ClientMsg::Spawn { req, .. } => (2, Some(*req)),
+            ClientMsg::List { req } => (3, Some(*req)),
+            ClientMsg::Attach { .. } => (4, None),
+            ClientMsg::Detach { .. } => (5, None),
+            ClientMsg::Input { .. } => (6, None),
+            ClientMsg::Resize { .. } => (7, None),
+            ClientMsg::Scroll { .. } => (8, None),
+            ClientMsg::Kill { .. } => (9, None),
+            ClientMsg::KillReq { req, .. } => (10, Some(*req)),
+            ClientMsg::Detail { req, .. } => (11, Some(*req)),
+            ClientMsg::Search { req, .. } => (12, Some(*req)),
+            ClientMsg::ScrollTo { .. } => (13, None),
+            ClientMsg::Park { req, .. } => (14, Some(*req)),
+            ClientMsg::Unpark { req, .. } => (15, Some(*req)),
+            ClientMsg::JumpPrompt { .. } => (16, None),
+            ClientMsg::HookReport { .. } => (17, None),
+            ClientMsg::ListParked { req, .. } => (18, Some(*req)),
+        }
+    };
+    let mut msgs = client_msgs();
+    msgs.push(ClientMsg::Detail {
+        req: 300,
+        session: 1,
+    });
+    msgs.push(ClientMsg::Search {
+        req: 301,
+        session: 1,
+        query: "q".into(),
+        case_sensitive: true,
+    });
+    msgs.push(ClientMsg::ListParked {
+        req: 70_000,
+        tag: "/r/x".into(),
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    for m in &msgs {
+        let (index, req) = expected(m);
+        let bytes = payload(m);
+        let (got_index, _) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
+        assert_eq!(got_index, index, "{m:?}");
+        seen.insert(index);
+        if index >= 18 {
+            let req = req.unwrap_or_else(|| panic!("variant {index} has no req: {m:?}"));
+            let ((_, second), _) = postcard::take_from_bytes::<(u32, u32)>(&bytes).unwrap();
+            assert_eq!(second, req, "req is not first: {m:?}");
+            assert_eq!(twenty2nd_proto::unknown_request_id(&bytes), None, "known");
+        }
+    }
+    let highest = *seen.last().unwrap();
+    assert_eq!(highest + 1, CLIENT_MSG_VARIANTS);
+    assert_eq!(
+        seen.len() as u32,
+        CLIENT_MSG_VARIANTS,
+        "every variant has a sample"
+    );
+}
+
 /// A client frame this build cannot decode: a variant appended later (index 19 and up) gives
 /// its leading `req`; a known variant with broken fields, or garbage, gives none.
 #[test]

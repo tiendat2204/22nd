@@ -128,3 +128,19 @@ I merged `gpui-port` first; it was a fast-forward.
 - `cargo test -p twenty2nd-proto -p twenty2nd-daemon -p twenty2nd-client -p twenty2nd-core`: all ok, 0 failed. Core lib 1128, daemon e2e 42, handoff 28, client lib 35.
 - `TWENTY2ND_SCHEME=light cargo test -p twenty2nd`: 423 passed.
 - `check-standalone`: ok.
+
+## Follow-up 2
+
+I merged `gpui-port` first; it was a fast-forward.
+
+1. **Req-first rule enforced in a test.** `proto` gained `appended_client_msgs_carry_req_first`.
+   - It matches every `ClientMsg` variant exhaustively, giving each one's index and its req, if any. A new variant does not compile until it is added there.
+   - For every variant with index 18 or higher, it asserts that a req exists and that it is the second varint.
+   - It asserts that the highest index + 1 equals `CLIENT_MSG_VARIANTS`, and that each index from 0 to 18 has a sample message.
+2. **The switch-off is keyed by pid and epoch.** `no_list_parked` now holds `(pid, epoch)`, not just the pid. A test checks that the same pid in another epoch is asked again.
+3. **The reconnect loop's error path now clears pending requests.** It does this under the writer lock, right after taking the writer from the failed attempt.
+   - Why: `resync` publishes the writer before it lists, so the `ListParked` retry can go out on an attempt that a really old daemon then closes. That retry now ends as a connection loss instead of waiting out its 5 s timeout.
+   - Risk is low. Only requests written on that dead connection are in flight at that point. Holding the writer lock means no request on a later connection can be failed. The lock order (writer, then pending) matches the start of `reconnect`.
+   - There is no dedicated test: it would need a real handshake to fail mid-resync. The existing reconnect tests in the client e2e suite pass.
+
+Gates: fmt ok; clippy (native and Windows) clean; proto, daemon, client and core tests all ok (proto 19, core 1128, daemon e2e 42, handoff 28, client 35); light 423; check-standalone ok.

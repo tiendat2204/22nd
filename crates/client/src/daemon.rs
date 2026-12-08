@@ -306,7 +306,7 @@ struct Shared {
     reports: Mutex<ReportCache>,
     /// Pid of a daemon that dropped the connection on `ListParked` (built before it): not
     /// asked again, so every worktree delete does not cost it a reconnect.
-    no_list_parked: Mutex<Option<u32>>,
+    no_list_parked: Mutex<Option<(u32, u64)>>,
     /// Test hook: number of `Detail` requests written.
     #[cfg(test)]
     detail_sent: AtomicU32,
@@ -690,8 +690,16 @@ impl Shared {
                     return Some(reader);
                 }
                 Err(e) => {
-                    if let Some(stream) = lock(&self.writer).take() {
-                        let _ = stream.shutdown(Shutdown::Both);
+                    {
+                        let mut writer = lock(&self.writer);
+                        if let Some(stream) = writer.take() {
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        // A request written on this attempt's connection (`resync` publishes
+                        // it before it lists) is lost with it: fail it now, not at its
+                        // timeout. Under the writer lock, so no request of a later
+                        // connection is failed.
+                        lock(&self.pending).clear();
                     }
                     // E.g. the daemon exited for idleness just as we were connecting.
                     if let Some(l) = launcher.as_mut().filter(|_| daemon_absent(&e)) {
@@ -1245,7 +1253,7 @@ impl EpochScoped<'_> {
     /// brief drop of a current daemon costs nothing beyond the retry.
     pub fn parked_sessions(&self, tag: &str) -> anyhow::Result<Vec<SessionId>> {
         let at = self.shared.daemon_at();
-        if *lock(&self.shared.no_list_parked) == Some(at.0) {
+        if *lock(&self.shared.no_list_parked) == Some(at) {
             bail!("the daemon (pid {}) cannot list parked sessions", at.0);
         }
         let first = match self.ask_parked(tag) {
@@ -1261,7 +1269,7 @@ impl EpochScoped<'_> {
             Asked::Answered(r) => r,
             Asked::Lost(e) => {
                 if again == at && self.shared.daemon_at() == at {
-                    *lock(&self.shared.no_list_parked) = Some(at.0);
+                    *lock(&self.shared.no_list_parked) = Some(at);
                 }
                 Err(e.context("list parked sessions (asked twice)"))
             }
@@ -1696,7 +1704,7 @@ mod tests {
             read_list_parked(&mut daemon);
             daemon = drop_and_reconnect(&shared, 2);
             assert!(asked.join().unwrap().is_err());
-            assert_eq!(*lock(&shared.no_list_parked), Some(2));
+            assert_eq!(*lock(&shared.no_list_parked), Some((2, 1)));
         });
         // Not asked again: no third reconnect for every delete.
         let start = Instant::now();
@@ -1706,6 +1714,23 @@ mod tests {
             nothing_written(&mut daemon),
             "asked a daemon that cannot answer"
         );
+        // The same pid in another epoch (a pid reused by an unrelated daemon) is asked.
+        daemon = drop_and_reconnect(&shared, 2);
+        lock(&shared.welcome).epoch = 5;
+        let other = EpochScoped {
+            shared: &shared,
+            epoch: Some(5),
+        };
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| other.parked_sessions("/r/x"));
+            let req = read_list_parked(&mut daemon);
+            shared.dispatch(DaemonMsg::ParkedList {
+                req,
+                sessions: vec![8],
+            });
+            assert_eq!(asked.join().unwrap().unwrap(), vec![8]);
+        });
+        lock(&shared.welcome).epoch = 1;
         // Another daemon (after an upgrade) is asked again.
         std::thread::scope(|s| {
             daemon = drop_and_reconnect(&shared, 3);
